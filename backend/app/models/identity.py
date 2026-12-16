@@ -5,7 +5,7 @@ from app.models.base import Base, TimestampMixin
 class Tenant(Base, TimestampMixin):
     __tablename__ = "tenants"
     id: Mapped[int] = mapped_column(primary_key=True)
-    tenant_code: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    tenant_code: Mapped[str] = mapped_column(String(64), unique=True)
     name: Mapped[str] = mapped_column(String(128))
     status: Mapped[str] = mapped_column(String(20), default="active")
 
@@ -24,7 +24,7 @@ class Role(Base):
     __tablename__ = "roles"
     __table_args__ = (UniqueConstraint("tenant_id", "role_code", name="uq_roles_tenant_code"),)
     id: Mapped[int] = mapped_column(primary_key=True)
-    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), index=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"))
     role_code: Mapped[str] = mapped_column(String(64))
     role_name: Mapped[str] = mapped_column(String(128))
 
