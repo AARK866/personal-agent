@@ -1,27 +1,32 @@
 import asyncio
 from sqlalchemy import select
 from app.core.database import SessionLocal
-from app.core.security import hash_password
 from app.core.config import settings
-from app.models.identity import Tenant, User, Role, UserRole
+from app.models.identity import Role, UserRole
+from app.repositories import identity_repository as identity_repo
+from app.services import identity_service
 from app.models.advanced import RolePermission
 from app.models.agent import Agent
 
 async def main():
     async with SessionLocal() as db:
-        tenant = await db.scalar(select(Tenant).where(Tenant.tenant_code == settings.default_tenant_code))
-        if not tenant:
-            tenant = Tenant(tenant_code=settings.default_tenant_code, name="Demo Tenant")
-            db.add(tenant)
-            await db.flush()
-        user = await db.scalar(select(User).where(
-            User.tenant_id == tenant.id, User.username == settings.default_admin_username))
-        if not user:
-            user = User(tenant_id=tenant.id, username=settings.default_admin_username,
-                email=settings.default_admin_email, nickname="系统管理员",
-                password_hash=hash_password(settings.default_admin_password))
-            db.add(user)
-            await db.flush()
+        tenant = await identity_repo.get_tenant_by_code(db, settings.default_tenant_code)
+        if tenant is None:
+            tenant = await identity_service.create_tenant(
+                db, tenant_code=settings.default_tenant_code, name="Demo Tenant"
+            )
+        user = await identity_repo.get_user_by_username(
+            db, tenant.id, settings.default_admin_username
+        )
+        if user is None:
+            user = await identity_service.create_user(
+                db,
+                tenant_id=tenant.id,
+                username=settings.default_admin_username,
+                email=settings.default_admin_email,
+                nickname="系统管理员",
+                password=settings.default_admin_password,
+            )
         role = await db.scalar(select(Role).where(
             Role.tenant_id == tenant.id, Role.role_code == "admin"))
         if not role:
