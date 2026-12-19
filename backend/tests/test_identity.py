@@ -239,3 +239,143 @@ async def test_bootstrap_is_repeatable_and_keeps_existing_password(sessions, mon
         tenant = await repo.get_tenant_by_code(db, config.default_tenant_code)
         user = await repo.get_user_by_username(db, tenant.id, config.default_admin_username)
         assert user.password_hash == original_hash
+
+
+@pytest_asyncio.fixture
+async def auth_client(sessions):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from app.api.routes.auth import router
+    from app.core.database import get_db
+
+    application = FastAPI()
+    application.include_router(router, prefix="/api/v1")
+
+    async def override_db():
+        async with sessions() as db:
+            yield db
+
+    application.dependency_overrides[get_db] = override_db
+    async with AsyncClient(
+        transport=ASGITransport(app=application), base_url="http://test"
+    ) as client:
+        yield client
+
+
+@pytest.mark.asyncio
+async def test_auth_http_login_and_me(sessions, auth_client):
+    async with sessions() as db:
+        tenant = await make_tenant(db)
+        user = await make_user(db, tenant.id)
+        role = Role(tenant_id=tenant.id, role_code="member", role_name="Member")
+        db.add(role)
+        await db.flush()
+        db.add(UserRole(user_id=user.id, role_id=role.id))
+        await db.commit()
+        tenant_id, user_id = tenant.id, user.id
+
+    response = await auth_client.post("/api/v1/auth/login", json={
+        "tenant_code": "company-a", "username": "alice", "password": PASSWORD,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["token_type"] == "bearer"
+    assert body["expires_in"] > 0
+    assert body["user"] == {
+        "id": user_id, "tenant_id": tenant_id, "tenant_code": "company-a",
+        "username": "alice", "nickname": None, "roles": ["member"],
+    }
+    assert "password_hash" not in body["user"]
+    headers = {"Authorization": "Bearer " + body["access_token"]}
+    me = await auth_client.get("/api/v1/auth/me", headers=headers)
+    assert me.status_code == 200
+    assert me.json()["roles"] == ["member"]
+
+
+@pytest.mark.asyncio
+async def test_login_failures_use_same_401_response(sessions, auth_client):
+    async with sessions() as db:
+        a = await make_tenant(db)
+        b = await make_tenant(db, "company-b")
+        b.status = "inactive"
+        await make_user(db, a.id)
+        inactive = await make_user(db, a.id, "disabled")
+        inactive.is_active = False
+        corrupted = await make_user(db, a.id, "corrupted")
+        corrupted.password_hash = "invalid-hash"
+        await db.commit()
+
+    cases = [
+        ("missing-tenant", "alice", PASSWORD),
+        ("company-b", "alice", PASSWORD),
+        ("company-a", "missing-user", PASSWORD),
+        ("company-a", "alice", "wrong-password"),
+        ("company-a", "disabled", PASSWORD),
+        ("company-a", "corrupted", PASSWORD),
+        ("company-a", "alice", "汉" * 25),
+    ]
+    for code, username, password in cases:
+        response = await auth_client.post("/api/v1/auth/login", json={
+            "tenant_code": code, "username": username, "password": password,
+        })
+        assert response.status_code == 401
+        assert response.json() == {"detail": "租户、用户名或密码错误"}
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+@pytest.mark.asyncio
+async def test_existing_token_rechecks_database_identity_and_roles(sessions, auth_client):
+    from app.core.security import create_access_token
+
+    async with sessions() as db:
+        a = await make_tenant(db)
+        b = await make_tenant(db, "company-b")
+        user = await make_user(db, a.id)
+        await db.commit()
+        a_id, b_id, user_id = a.id, b.id, user.id
+
+    def headers(token):
+        return {"Authorization": "Bearer " + token}
+
+    token = create_access_token(str(user_id), a_id, "company-a", ["admin"])
+    valid_headers = headers(token)
+
+    # A signed role claim without a current DB membership must not grant a role.
+    response = await auth_client.get("/api/v1/auth/me", headers=valid_headers)
+    assert response.status_code == 200
+    assert response.json()["roles"] == []
+
+    # Wrong tenant binding and stale tenant code are rejected even if signed.
+    for bad_token in (
+        create_access_token(str(user_id), b_id, "company-b", []),
+        create_access_token(str(user_id), a_id, "other-code", []),
+        "invalid-token",
+    ):
+        response = await auth_client.get("/api/v1/auth/me", headers=headers(bad_token))
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+
+    response = await auth_client.get("/api/v1/auth/me")
+    assert response.status_code == 401
+
+    async with sessions() as db:
+        await service.set_user_active(db, tenant_id=a_id, user_id=user_id, is_active=False)
+        await db.commit()
+    assert (await auth_client.get("/api/v1/auth/me", headers=valid_headers)).status_code == 401
+
+    async with sessions() as db:
+        await service.set_user_active(db, tenant_id=a_id, user_id=user_id, is_active=True)
+        tenant = await repo.get_tenant_by_id(db, a_id)
+        tenant.status = "inactive"
+        await db.commit()
+    assert (await auth_client.get("/api/v1/auth/me", headers=valid_headers)).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_malformed_login_does_not_echo_password(auth_client):
+    response = await auth_client.post("/api/v1/auth/login", json={
+        "tenant_code": "company-a", "username": "alice", "password": "secret!",
+    })
+    assert response.status_code == 422
+    assert "secret!" not in response.text
+    assert response.json()["detail"][0]["loc"][-1] == "password"

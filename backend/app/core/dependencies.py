@@ -3,9 +3,10 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.core.security import decode_token
+from app.core.security import decode_token, unauthorized
 from app.core.database import get_db
-from app.models.identity import User, UserRole, Role
+from app.models.identity import UserRole, Role
+from app.repositories import identity_repository as identity_repo
 from app.models.advanced import RolePermission
 
 bearer = HTTPBearer(auto_error=False)
@@ -23,17 +24,16 @@ async def current_user(
     db: AsyncSession = Depends(get_db)
 ) -> UserContext:
     if not credentials:
-        raise HTTPException(401, "Not authenticated")
+        raise unauthorized("Not authenticated")
     payload = decode_token(credentials.credentials)
-    try:
-        user_id, tenant_id = int(payload["sub"]), int(payload["tenant_id"])
-    except (ValueError, KeyError, TypeError):
-        raise HTTPException(401, "Invalid token subject")
-    user = await db.scalar(select(User).where(
-        User.id == user_id, User.tenant_id == tenant_id, User.is_active.is_(True)
-    ))
-    if not user:
-        raise HTTPException(401, "User unavailable")
+    user_id, tenant_id = int(payload["sub"]), payload["tenant_id"]
+    tenant = await identity_repo.get_tenant_by_id(db, tenant_id)
+    if tenant is None or tenant.status != "active" or tenant.tenant_code != payload["tenant_code"]:
+        raise unauthorized("User unavailable")
+    user = await identity_repo.get_user_by_id(db, tenant_id, user_id)
+    if user is None or not user.is_active:
+        raise unauthorized("User unavailable")
+    # Roles and permissions are read from the database, not trusted from JWT.
     role_rows = await db.scalars(
         select(Role.role_code).join(UserRole, UserRole.role_id == Role.id)
         .where(UserRole.user_id == user.id, Role.tenant_id == tenant_id)
@@ -44,7 +44,7 @@ async def current_user(
         .where(UserRole.user_id == user.id, Role.tenant_id == tenant_id)
     )
     return UserContext(user_id=user.id, tenant_id=tenant_id,
-        tenant_code=payload.get("tenant_code", ""), roles=list(role_rows),
+        tenant_code=tenant.tenant_code, roles=list(role_rows),
         permissions=list(permission_rows))
 
 def require_roles(*allowed: str):

@@ -9,7 +9,7 @@ from asyncio import to_thread
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import hash_password
+from app.core.security import hash_password, validate_password
 from app.models.identity import Tenant, User
 from app.repositories import identity_repository as repo
 
@@ -79,12 +79,10 @@ async def create_user(
     nickname: str | None = None,
 ) -> User:
     username = _identifier(username, "username")
-    # bcrypt has a 72-byte input limit, not a 72-character limit.
-    if len(password) < 8 or len(password.encode("utf-8")) > 72 or "\x00" in password:
-        raise IdentityValidationError(
-            "Password must be at least 8 characters and at most 72 UTF-8 bytes, "
-            "without NUL characters"
-        )
+    try:
+        validate_password(password)
+    except ValueError as exc:
+        raise IdentityValidationError(str(exc)) from None
     if email is not None and len(email) > 128:
         raise IdentityValidationError("Email must be at most 128 characters")
     if nickname is not None and len(nickname) > 64:

@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -25,7 +26,7 @@ class Settings(BaseSettings):
     app_env: str = Field(default="local", min_length=1)
     secret_key: str = "change-this-secret-key-in-production"
     jwt_secret_key: str = "change-this-jwt-secret-key-in-production"
-    jwt_algorithm: str = "HS256"
+    jwt_algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
     access_token_minutes: int = Field(default=60, gt=0)
 
     database_url: str = "postgresql+asyncpg://app:change-me@localhost:5432/personal_agent"
