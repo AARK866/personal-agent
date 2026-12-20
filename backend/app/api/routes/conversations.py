@@ -120,8 +120,8 @@ async def send_message(conversation_id: int, payload: MessageCreate,
         if not answer:
             raise RuntimeError("模型未返回有效内容")
     except Exception as exc:
-        logger.exception("Agent execution failed")
-        raise HTTPException(502, f"Agent 执行失败：{str(exc)[:300]}")
+        logger.warning("Agent execution failed: %s", type(exc).__name__)
+        raise HTTPException(502, "Agent 执行失败，请稍后重试") from None
     db.add(Message(tenant_id=ctx.tenant_id, conversation_id=conv.id, user_id=ctx.user_id,
                    role="assistant", content=answer))
     if conv.title == "新对话":
@@ -198,8 +198,8 @@ async def stream_message(conversation_id: int, payload: MessageCreate,
             # 客户端断开时不再向已关闭的连接写事件。
             raise
         except Exception as exc:
-            logger.exception("Streaming Agent execution failed")
-            yield f"event: error\ndata: {json.dumps({'message': str(exc)[:300]}, ensure_ascii=False)}\n\n"
+            logger.warning("Streaming Agent execution failed: %s", type(exc).__name__)
+            yield f"event: error\ndata: {json.dumps({'message': 'Agent 执行失败，请稍后重试'}, ensure_ascii=False)}\n\n"
         yield "event: done\ndata: {}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream",

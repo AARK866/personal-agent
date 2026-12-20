@@ -1,0 +1,278 @@
+"""Day 7 integration gate: actual API, JWT, ORM and LangGraph.
+
+Only the database backend and external chat provider are substituted. The
+SQLite database is recreated per test; never connect to the configured DB.
+"""
+import json
+from types import SimpleNamespace
+
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from sqlalchemy import Integer, MetaData, event, func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.agents import graph, nodes
+from app.api.routes import conversations
+from app.core.database import get_db
+from app.main import app
+from app.models.agent import Agent, Conversation, Message
+from app.models.advanced import AuditLog, RolePermission
+from app.models.base import Base
+from app.models.identity import Role, Tenant, User, UserRole
+from app.services.identity_service import create_user
+from scripts.bootstrap_admin import BootstrapError, initialize_admin
+
+PASSWORD = "Acceptance-Test123!"
+BASE = "/api/v1"
+AC = BASE + "/access-control"
+
+
+def config(tenant="acceptance-a", **changes):
+    return SimpleNamespace(**({
+        "default_tenant_code": tenant,
+        "default_admin_username": "admin",
+        "default_admin_email": "admin@example.com",
+        "default_admin_password": PASSWORD,
+        "app_env": "local",
+    } | changes))
+
+
+@pytest_asyncio.fixture
+async def env(monkeypatch):
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def foreign_keys(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    metadata = MetaData()
+    for table in Base.metadata.sorted_tables:
+        copy = table.to_metadata(metadata)
+        if "id" in copy.c:
+            copy.c.id.type = Integer()
+    async with engine.begin() as connection:
+        await connection.run_sync(metadata.create_all)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def override_db():
+        async with sessions() as db:
+            try:
+                yield db
+            except Exception:
+                await db.rollback()
+                raise
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_db)
+    monkeypatch.setattr(conversations, "SessionLocal", sessions)
+    graph._compile_graph.cache_clear()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            yield SimpleNamespace(sessions=sessions, client=client)
+    finally:
+        graph._compile_graph.cache_clear()
+        await engine.dispose()
+
+
+async def seed(env, cfg=None):
+    async with env.sessions.begin() as db:
+        return await initialize_admin(db, cfg or config())
+
+
+async def login(env, tenant="acceptance-a", username="admin"):
+    response = await env.client.post(BASE + "/auth/login", json={
+        "tenant_code": tenant, "username": username, "password": PASSWORD,
+    })
+    assert response.status_code == 200, response.text
+    return {"Authorization": "Bearer " + response.json()["access_token"]}
+
+
+async def count(db, model):
+    return await db.scalar(select(func.count()).select_from(model))
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_repairs_missing_records_preserves_existing_configuration(env):
+    await seed(env)
+    async with env.sessions.begin() as db:
+        user = await db.scalar(select(User))
+        original_hash = user.password_hash
+        agent = await db.scalar(select(Agent))
+        agent.system_prompt = "Custom prompt"
+        membership = await db.scalar(select(UserRole))
+        await db.delete(membership)
+        await db.delete(await db.scalar(select(RolePermission)))
+    await seed(env, config(default_admin_password="Not-The-Old-Password123!"))
+    await seed(env)
+    async with env.sessions() as db:
+        for model in (Tenant, User, Role, UserRole, RolePermission, Agent):
+            assert await count(db, model) == 1
+        assert (await db.scalar(select(User))).password_hash == original_hash
+        assert (await db.scalar(select(Agent))).system_prompt == "Custom prompt"
+    headers = await login(env)
+    me = await env.client.get(BASE + "/auth/me", headers=headers)
+    assert me.json()["permissions"] == ["*"]
+
+
+@pytest.mark.parametrize("disabled", ["tenant", "user"])
+@pytest.mark.asyncio
+async def test_bootstrap_never_reactivates_disabled_identity(env, disabled):
+    await seed(env)
+    async with env.sessions.begin() as db:
+        if disabled == "tenant":
+            (await db.scalar(select(Tenant))).status = "inactive"
+        else:
+            (await db.scalar(select(User))).is_active = False
+        # Missing privilege must not be restored on disabled identity.
+        await db.delete(await db.scalar(select(UserRole)))
+    with pytest.raises(BootstrapError, match="inactive"):
+        await seed(env)
+    async with env.sessions() as db:
+        assert await count(db, UserRole) == 0
+        if disabled == "tenant":
+            assert (await db.scalar(select(Tenant))).status == "inactive"
+        else:
+            assert not (await db.scalar(select(User))).is_active
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_failure_rolls_back_new_tenant(env):
+    with pytest.raises(BootstrapError, match="non-default"):
+        await seed(env, config(app_env="production",
+                               default_admin_password="ChangeThis-Immediately!"))
+    async with env.sessions() as db:
+        assert await count(db, Tenant) == 0
+        assert await count(db, User) == 0
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_duplicate_agent_failure_rolls_back_permission_repair(env):
+    await seed(env)
+    async with env.sessions.begin() as db:
+        agent = await db.scalar(select(Agent))
+        db.add(Agent(tenant_id=agent.tenant_id, owner_user_id=agent.owner_user_id,
+                     agent_code="personal-default", agent_name="Duplicate"))
+        await db.delete(await db.scalar(select(RolePermission)))
+    with pytest.raises(BootstrapError, match="Multiple default agents"):
+        await seed(env)
+    async with env.sessions() as db:
+        assert await count(db, RolePermission) == 0
+        assert await count(db, Agent) == 2
+
+
+@pytest.mark.asyncio
+async def test_full_identity_lifecycle_and_tenant_isolation(env):
+    await seed(env)
+    await seed(env, config("acceptance-b"))
+    async with env.sessions.begin() as db:
+        tenant = await db.scalar(select(Tenant).where(Tenant.tenant_code == "acceptance-a"))
+        member = await create_user(db, tenant_id=tenant.id, username="member", password=PASSWORD)
+        member_id = member.id
+    client = env.client
+    admin = await login(env)
+    foreign = await login(env, "acceptance-b")
+    member = await login(env, username="member")
+
+    assert (await client.get(BASE + "/agents")).status_code == 401
+    assert (await client.get(BASE + "/agents", headers=member)).status_code == 403
+    assert (await client.get(BASE + "/agents", headers=admin)).status_code == 200
+    own_agents = (await client.get(BASE + "/agents", headers=admin)).json()
+    foreign_agents = (await client.get(BASE + "/agents", headers=foreign)).json()
+    assert len(own_agents) == len(foreign_agents) == 1
+    assert own_agents[0]["id"] != foreign_agents[0]["id"]
+
+    role = await client.post(AC + "/roles", headers=admin,
+                             json={"role_code": "reader", "role_name": "Reader"})
+    assert role.status_code == 201
+    role_id = role.json()["id"]
+    assert (await client.post(AC + "/role-permissions", headers=admin,
+                              json={"role_id": role_id, "permission_code": "agent.read"})).status_code == 200
+    assert (await client.post(f"{AC}/users/{member_id}/roles/{role_id}", headers=foreign)).status_code == 404
+    assert (await client.post(f"{AC}/users/{member_id}/roles/{role_id}", headers=admin)).status_code == 200
+    assert (await client.get(BASE + "/agents", headers=member)).json() == []
+    assert (await client.post(BASE + "/agents", headers=member,
+                              json={"agent_code": "denied", "agent_name": "Denied"})).status_code == 403
+    assert (await client.delete(f"{AC}/users/{member_id}/roles/{role_id}", headers=admin)).status_code == 200
+    assert (await client.get(BASE + "/agents", headers=member)).status_code == 403
+    logs = (await client.get(BASE + "/audit-logs", headers=admin)).json()
+    assert {"rbac.role.create", "rbac.permission.grant", "rbac.role.assign",
+            "rbac.role.revoke"} <= {row["action"] for row in logs}
+    assert (await client.get(BASE + "/audit-logs", headers=foreign)).json() == []
+
+    async with env.sessions.begin() as db:
+        (await db.get(User, member_id)).is_active = False
+    assert (await client.get(BASE + "/auth/me", headers=member)).status_code == 401
+
+
+def sse_events(text):
+    events = []
+    for block in text.strip().split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in block.splitlines() if ": " in line)
+        events.append((fields["event"], json.loads(fields["data"])))
+    return events
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_to_langgraph_chat_and_history(env, monkeypatch):
+    await seed(env)
+    await seed(env, config("acceptance-b"))
+    client = env.client
+    headers = await login(env)
+    foreign = await login(env, "acceptance-b")
+    mock_model = FakeListChatModel(responses=["first response", "second response"])
+    monkeypatch.setattr(nodes, "build_chat_model", lambda: mock_model)
+
+    created = await client.post(BASE + "/conversations", headers=headers)
+    assert created.status_code == 200
+    conversation_id = created.json()["id"]
+    path = f"{BASE}/conversations/{conversation_id}"
+    payload = {"content": "first question", "enable_memory": False}
+    result = await client.post(path + "/messages", headers=headers, json=payload)
+    assert result.status_code == 200, result.text
+    assert result.json() == {"answer": "first response", "status": "completed"}
+
+    stream = await client.post(path + "/stream", headers=headers,
+                               json={"content": "second question", "enable_memory": False})
+    assert stream.status_code == 200
+    assert stream.headers["content-type"].startswith("text/event-stream")
+    events = sse_events(stream.text)
+    assert [kind for kind, _ in events][-2:] == ["completed", "done"]
+    assert "".join(data["content"] for kind, data in events if kind == "token") == "second response"
+
+    history = await client.get(path + "/messages", headers=headers)
+    assert [(m["role"], m["content"]) for m in history.json()] == [
+        ("user", "first question"), ("assistant", "first response"),
+        ("user", "second question"), ("assistant", "second response"),
+    ]
+    assert (await client.get(path + "/messages", headers=foreign)).status_code == 404
+    assert (await client.post(path + "/messages", headers=foreign, json=payload)).status_code == 404
+    assert (await client.get(BASE + "/conversations", headers=foreign)).json() == []
+    async with env.sessions() as db:
+        assert await count(db, Conversation) == 1
+        assert await count(db, Message) == 4
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.asyncio
+async def test_graph_error_keeps_user_message_without_leaking_provider_detail(env, monkeypatch, streaming):
+    await seed(env)
+    headers = await login(env)
+    client = env.client
+    cid = (await client.post(BASE + "/conversations", headers=headers)).json()["id"]
+
+    def broken_model():
+        raise RuntimeError("private-provider-detail: not-for-client")
+
+    monkeypatch.setattr(nodes, "build_chat_model", broken_model)
+    path = f"{BASE}/conversations/{cid}"
+    response = await client.post(path + ("/stream" if streaming else "/messages"),
+                                 headers=headers, json={"content": "test error", "enable_memory": False})
+    assert "private-provider-detail" not in response.text
+    if streaming:
+        assert response.status_code == 200
+        assert [kind for kind, _ in sse_events(response.text)] == ["error", "done"]
+    else:
+        assert response.status_code == 502
+    history = (await client.get(path + "/messages", headers=headers)).json()
+    assert [(m["role"], m["content"]) for m in history] == [("user", "test error")]
