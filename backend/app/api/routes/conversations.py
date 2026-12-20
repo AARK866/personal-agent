@@ -6,7 +6,8 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db, SessionLocal
-from app.core.dependencies import current_user, UserContext
+from app.core.dependencies import require_permissions, UserContext
+from app.security.rbac import has_permissions
 from app.models.agent import Conversation, Message, Agent
 from app.schemas.agent import MessageCreate
 from app.agents.graph import get_agent_graph
@@ -29,7 +30,7 @@ async def _owned_conversation(db, conversation_id: int, ctx: UserContext):
     return conv
 
 @router.get("")
-async def list_conversations(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+async def list_conversations(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("conversation.read"))):
     rows = await db.scalars(select(Conversation).where(
         Conversation.tenant_id == ctx.tenant_id, Conversation.user_id == ctx.user_id,
         Conversation.status == "active"
@@ -39,13 +40,15 @@ async def list_conversations(db: AsyncSession = Depends(get_db), ctx: UserContex
 
 @router.post("")
 async def create_conversation(agent_id: int | None = Query(default=None), title: str = Query(default="新对话", max_length=256),
-                              db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+                              db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("conversation.create", "agent.read"))):
     if agent_id is None:
         agent = await db.scalar(select(Agent).where(
             Agent.tenant_id == ctx.tenant_id, Agent.owner_user_id == ctx.user_id,
             Agent.agent_code == "personal-default", Agent.status == "active"
         ))
         if not agent:
+            if not has_permissions(ctx.permissions, "agent.create"):
+                raise HTTPException(403, "Missing required permission")
             agent = Agent(tenant_id=ctx.tenant_id, owner_user_id=ctx.user_id,
                 agent_code="personal-default", agent_name="个人助理", agent_type="personal",
                 system_prompt="你是一个可靠的个人智能助理，擅长知识整理、分析、规划和执行建议。")
@@ -66,10 +69,10 @@ async def create_conversation(agent_id: int | None = Query(default=None), title:
 
 @router.get("/{conversation_id}/messages")
 async def messages(conversation_id: int, db: AsyncSession = Depends(get_db),
-                   ctx: UserContext = Depends(current_user)):
+                   ctx: UserContext = Depends(require_permissions("conversation.read"))):
     await _owned_conversation(db, conversation_id, ctx)
     rows = await db.scalars(select(Message).where(
-        Message.tenant_id == ctx.tenant_id,
+        Message.tenant_id == ctx.tenant_id, Message.user_id == ctx.user_id,
         Message.conversation_id == conversation_id,
     ).order_by(Message.id))
     return [{"id": x.id, "role": x.role, "content": x.content,
@@ -78,19 +81,22 @@ async def messages(conversation_id: int, db: AsyncSession = Depends(get_db),
 
 @router.post("/{conversation_id}/messages")
 async def send_message(conversation_id: int, payload: MessageCreate,
-                       db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+                       db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("conversation.write", "agent.execute"))):
     conv = await _owned_conversation(db, conversation_id, ctx)
     agent = await db.scalar(select(Agent).where(
         Agent.id == conv.agent_id, Agent.tenant_id == ctx.tenant_id,
-        Agent.owner_user_id == ctx.user_id
+        Agent.owner_user_id == ctx.user_id, Agent.status == "active"
     ))
     if not agent:
         raise HTTPException(404, "Agent not found")
     history_rows = await db.scalars(select(Message).where(
-        Message.conversation_id == conv.id, Message.tenant_id == ctx.tenant_id
+        Message.conversation_id == conv.id, Message.tenant_id == ctx.tenant_id,
+        Message.user_id == ctx.user_id
     ).order_by(Message.id.desc()).limit(20))
     history = [{"role": m.role, "content": m.content} for m in reversed(list(history_rows))]
-    memory_rows = await memory_service.search(db, ctx.tenant_id, ctx.user_id, payload.content, top_k=5)
+    memory_rows = await memory_service.search(db, ctx.tenant_id, ctx.user_id, payload.content, top_k=5) if (
+        payload.enable_memory and has_permissions(ctx.permissions, "memory.read")
+    ) else []
     memory_context = "\n".join(f"- {m.content}" for m in memory_rows)
     effective_prompt = (agent.system_prompt or "你是一个可靠的个人智能助理。")
     if memory_context:
@@ -121,12 +127,13 @@ async def send_message(conversation_id: int, payload: MessageCreate,
     if conv.title == "新对话":
         conv.title = payload.content[:40]
     await db.commit()
-    await memory_service.extract_from_conversation(db, ctx.tenant_id, ctx.user_id, conv.id, payload.content + "\n" + answer)
+    if payload.enable_memory and has_permissions(ctx.permissions, "memory.write"):
+        await memory_service.extract_from_conversation(db, ctx.tenant_id, ctx.user_id, conv.id, payload.content + "\n" + answer)
     return {"answer": answer, "status": "completed"}
 
 @router.post("/{conversation_id}/stream")
 async def stream_message(conversation_id: int, payload: MessageCreate,
-                         db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+                         db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("conversation.write", "agent.execute"))):
     conv = await _owned_conversation(db, conversation_id, ctx)
     agent = await db.scalar(select(Agent).where(
         Agent.id == conv.agent_id, Agent.tenant_id == ctx.tenant_id,
@@ -135,10 +142,13 @@ async def stream_message(conversation_id: int, payload: MessageCreate,
     if not agent:
         raise HTTPException(404, "Agent not found")
     history_rows = await db.scalars(select(Message).where(
-        Message.tenant_id == ctx.tenant_id, Message.conversation_id == conv.id
+        Message.tenant_id == ctx.tenant_id, Message.conversation_id == conv.id,
+        Message.user_id == ctx.user_id
     ).order_by(Message.id.desc()).limit(20))
     history = [{"role": m.role, "content": m.content} for m in reversed(list(history_rows))]
-    memory_rows = await memory_service.search(db, ctx.tenant_id, ctx.user_id, payload.content, top_k=5)
+    memory_rows = await memory_service.search(db, ctx.tenant_id, ctx.user_id, payload.content, top_k=5) if (
+        payload.enable_memory and has_permissions(ctx.permissions, "memory.read")
+    ) else []
     memory_context = "\n".join(f"- {m.content}" for m in memory_rows)
     effective_prompt = (agent.system_prompt or "你是一个可靠的个人智能助理。")
     if memory_context:
@@ -154,6 +164,8 @@ async def stream_message(conversation_id: int, payload: MessageCreate,
         conv.title = payload.content[:40]
     await db.commit()
     tenant_id, user_id, conv_id, system_prompt = ctx.tenant_id, ctx.user_id, conv.id, effective_prompt
+
+    can_write_memory = payload.enable_memory and has_permissions(ctx.permissions, "memory.write")
 
     async def event_stream():
         answer_parts = []
@@ -178,8 +190,9 @@ async def stream_message(conversation_id: int, payload: MessageCreate,
                 session.add(Message(tenant_id=tenant_id, conversation_id=conv_id,
                     user_id=user_id, role="assistant", content=answer))
                 await session.commit()
-                await memory_service.extract_from_conversation(session, tenant_id, user_id, conv_id,
-                    payload.content + "\n" + answer)
+                if can_write_memory:
+                    await memory_service.extract_from_conversation(session, tenant_id, user_id, conv_id,
+                        payload.content + "\n" + answer)
             yield f"event: completed\ndata: {json.dumps({'conversation_id': conv_id}, ensure_ascii=False)}\n\n"
         except asyncio.CancelledError:
             # 客户端断开时不再向已关闭的连接写事件。
@@ -195,7 +208,7 @@ async def stream_message(conversation_id: int, payload: MessageCreate,
 
 @router.get("/{conversation_id}/events")
 async def conversation_events(conversation_id: int, db: AsyncSession = Depends(get_db),
-                              ctx: UserContext = Depends(current_user)):
+                              ctx: UserContext = Depends(require_permissions("conversation.read"))):
     await _owned_conversation(db, conversation_id, ctx)
     async def stream():
         yield f"event: connected\ndata: {json.dumps({'conversation_id': conversation_id})}\n\n"

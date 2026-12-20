@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from app.core.database import get_db
-from app.core.dependencies import current_user, UserContext
+from app.core.dependencies import require_permissions, UserContext
 from app.models.task import Task, TaskEvent
 from app.models.agent import Agent
 from app.tasks.jobs import execute_agent_task
@@ -19,7 +19,7 @@ class TaskCreate(BaseModel):
 
 @router.post("")
 async def create_task(payload: TaskCreate, idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-                     db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+                     db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("task.create", "agent.execute"))):
     if payload.agent_id is not None:
         agent = await db.scalar(select(Agent).where(
             Agent.id == payload.agent_id, Agent.tenant_id == ctx.tenant_id,
@@ -51,14 +51,14 @@ async def create_task(payload: TaskCreate, idempotency_key: str | None = Header(
     return {"id": item.id, "status": item.status}
 
 @router.get("")
-async def list_tasks(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+async def list_tasks(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("task.read"))):
     rows = await db.scalars(select(Task).where(Task.tenant_id == ctx.tenant_id,
         Task.user_id == ctx.user_id).order_by(Task.id.desc()).limit(100))
     return [{"id": x.id, "name": x.task_name, "status": x.status,
              "created_at": x.created_at} for x in rows]
 
 @router.get("/{task_id}")
-async def get_task(task_id: int, db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+async def get_task(task_id: int, db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("task.read"))):
     item = await db.scalar(select(Task).where(Task.id == task_id,
         Task.tenant_id == ctx.tenant_id, Task.user_id == ctx.user_id))
     if not item: raise HTTPException(404, "Task not found")

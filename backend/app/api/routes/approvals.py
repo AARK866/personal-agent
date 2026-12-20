@@ -3,7 +3,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
-from app.core.dependencies import current_user, UserContext
+from app.core.dependencies import require_permissions, UserContext
 from app.models.task import Approval
 from app.models.advanced import ToolExecution
 from app.security.audit import write_audit
@@ -13,7 +13,7 @@ class ApprovalDecision(BaseModel):
     comment: str | None = None
 
 @router.get("")
-async def list_approvals(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+async def list_approvals(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("approval.read"))):
     stmt = select(Approval).where(Approval.tenant_id == ctx.tenant_id, Approval.status == "pending")
     if not set(ctx.roles).intersection({"admin", "security_admin"}):
         stmt = stmt.where(Approval.user_id == ctx.user_id)
@@ -43,10 +43,10 @@ async def _decide(approval_id, payload, decision, db, ctx):
 
 @router.post("/{approval_id}/approve")
 async def approve(approval_id: int, payload: ApprovalDecision,
-                  db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+                  db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("approval.decide", roles=("admin", "security_admin")))):
     return await _decide(approval_id, payload, "approved", db, ctx)
 
 @router.post("/{approval_id}/reject")
 async def reject(approval_id: int, payload: ApprovalDecision,
-                 db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+                 db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("approval.decide", roles=("admin", "security_admin")))):
     return await _decide(approval_id, payload, "rejected", db, ctx)

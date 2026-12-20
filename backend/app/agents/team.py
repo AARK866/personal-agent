@@ -8,7 +8,7 @@ from app.models.advanced import AgentDependency, AgentRun
 
 async def execute_team(db, tenant_id: int, user_id: int, parent_agent_id: int, input_text: str):
     parent = await db.scalar(select(Agent).where(
-        Agent.id == parent_agent_id, Agent.tenant_id == tenant_id, Agent.owner_user_id == user_id))
+        Agent.id == parent_agent_id, Agent.tenant_id == tenant_id, Agent.owner_user_id == user_id, Agent.status == "active"))
     if not parent:
         raise ValueError("Agent not found")
     deps = await db.scalars(select(AgentDependency).where(

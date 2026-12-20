@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.core.dependencies import current_user, UserContext
+from app.core.dependencies import require_permissions, UserContext
 from app.core.database import get_db
 from app.models.integration import Skill
 from app.skills.registry import skill_registry
@@ -26,7 +26,7 @@ class SkillExecute(BaseModel):
     arguments: dict = Field(default_factory=dict)
 
 @router.get("")
-async def list_skills(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+async def list_skills(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("skill.read"))):
     register_builtin_skills()
     rows = await db.scalars(select(Skill).where(
         Skill.tenant_id == ctx.tenant_id, Skill.enabled.is_(True)))
@@ -39,7 +39,7 @@ async def list_skills(db: AsyncSession = Depends(get_db), ctx: UserContext = Dep
 
 @router.post("/register")
 async def register_skill(payload: SkillRegister, db: AsyncSession = Depends(get_db),
-                         ctx: UserContext = Depends(current_user)):
+                         ctx: UserContext = Depends(require_permissions("skill.register"))):
     register_builtin_skills()
     try:
         handler = skill_registry.get(payload.handler_key)
@@ -58,7 +58,7 @@ async def register_skill(payload: SkillRegister, db: AsyncSession = Depends(get_
 
 @router.post("/{name}/execute")
 async def execute_skill(name: str, payload: SkillExecute,
-                        db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+                        db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("skill.execute"))):
     register_builtin_skills()
     try:
         persisted = await db.scalar(select(Skill).where(
@@ -72,6 +72,8 @@ async def execute_skill(name: str, payload: SkillExecute,
             raise HTTPException(409, "该工具需要审批后执行")
         result = await executor.execute(handler_name, payload.arguments, ctx)
         return {"tool": name, "result": result}
+    except HTTPException:
+        raise
     except KeyError:
         raise HTTPException(404, "Skill not found")
     except (ValueError, PermissionError) as exc:

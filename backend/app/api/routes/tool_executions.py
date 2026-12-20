@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
-from app.core.dependencies import current_user, UserContext
+from app.core.dependencies import require_permissions, UserContext
 from app.models.advanced import ToolExecution
 from app.models.task import Approval, Task
 from app.mcp.policy import authorize_tool
@@ -17,7 +17,7 @@ class ToolExecutionRequest(BaseModel):
 
 @router.post("")
 async def request_execution(payload: ToolExecutionRequest, db: AsyncSession = Depends(get_db),
-                            ctx: UserContext = Depends(current_user)):
+                            ctx: UserContext = Depends(require_permissions("tool.execute"))):
     try:
         policy = authorize_tool(payload.action, ctx.roles)
     except PermissionError as exc:
@@ -44,7 +44,7 @@ async def request_execution(payload: ToolExecutionRequest, db: AsyncSession = De
             "approval_id": execution.approval_id, "risk_level": execution.risk_level}
 
 @router.get("")
-async def list_executions(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+async def list_executions(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("tool.read"))):
     from sqlalchemy import select
     rows = await db.scalars(select(ToolExecution).where(
         ToolExecution.tenant_id == ctx.tenant_id, ToolExecution.user_id == ctx.user_id

@@ -13,19 +13,41 @@ async def _execute_agent_task(task_id: int):
     from app.models.task import Task, TaskEvent
     from app.models.agent import Agent
     from app.agents.graph import get_agent_graph
+    from app.core.dependencies import load_user_context
+    from app.security.rbac import has_permissions
+    from app.security.audit import write_audit
     async with SessionLocal() as db:
         task = await db.scalar(select(Task).where(Task.id == task_id).with_for_update())
         if not task:
             return {"task_id": task_id, "status": "not_found"}
         if task.status == "completed":
             return {"task_id": task_id, "status": "completed", "idempotent": True}
+        ctx = await load_user_context(db, task.tenant_id, task.user_id)
+        required = ("task.create", "agent.execute")
+        if task.task_type == "automation":
+            required += ("automation.write",)
+        authorized = (task.task_type in {"agent", "automation"}
+                      and ctx is not None and has_permissions(ctx.permissions, *required))
+        agent = None
+        if authorized and task.agent_id is not None:
+            agent = await db.scalar(select(Agent).where(
+                Agent.id == task.agent_id, Agent.tenant_id == task.tenant_id,
+                Agent.owner_user_id == task.user_id, Agent.status == "active"))
+            authorized = agent is not None
+        if not authorized:
+            task.status = "failed"
+            task.error_message = "Task authorization denied"
+            db.add(TaskEvent(task_id=task.id, event_type="authorization_denied", event_data={}))
+            await write_audit(db, task.tenant_id, task.user_id, "task.authorization_denied",
+                              "task", str(task.id), outcome="denied")
+            await db.commit()
+            # Authorization failures are terminal for this delivery, not retryable errors.
+            return {"task_id": task.id, "status": task.status, "reason": "authorization_denied"}
+
         task.status = "running"
         db.add(TaskEvent(task_id=task.id, event_type="started", event_data={"worker_id": self_worker()}))
         await db.commit()
         try:
-            agent = await db.scalar(select(Agent).where(
-                Agent.id == task.agent_id, Agent.tenant_id == task.tenant_id,
-                Agent.owner_user_id == task.user_id, Agent.status == "active"))
             graph = await get_agent_graph()
             result = await graph.ainvoke({
                 "tenant_id": task.tenant_id, "user_id": task.user_id,
@@ -58,6 +80,9 @@ async def _dispatch_due_automations():
     from app.core.database import SessionLocal
     from app.models.advanced import Automation
     from app.models.task import Task
+    from app.core.dependencies import load_user_context
+    from app.security.rbac import has_permissions
+    from app.security.audit import write_audit
     from sqlalchemy import select
     now = datetime.now(timezone.utc)
     count = 0
@@ -67,6 +92,17 @@ async def _dispatch_due_automations():
             Automation.enabled.is_(True), Automation.next_run_at <= now
         ).with_for_update(skip_locked=True).limit(100))).all())
         for item in rows:
+            ctx = await load_user_context(db, item.tenant_id, item.user_id)
+            if ctx is None or not has_permissions(
+                ctx.permissions, "automation.write", "task.create", "agent.execute"
+            ):
+                # Advance the schedule without creating a task. Keep the rule enabled
+                # so that a later legitimate grant can restore future executions.
+                item.next_run_at = now + timedelta(seconds=max(60, item.interval_seconds))
+                await write_audit(db, item.tenant_id, item.user_id,
+                                  "automation.authorization_denied", "automation",
+                                  str(item.id), outcome="denied")
+                continue
             data = item.task_template or {}
             task = Task(tenant_id=item.tenant_id, user_id=item.user_id,
                 task_name=item.name, task_type="automation", input_data=data,

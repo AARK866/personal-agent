@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, HttpUrl, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.core.dependencies import current_user, UserContext
+from app.core.dependencies import require_permissions, UserContext
 from app.core.database import get_db
 from app.models.integration import MCPServer
 from app.mcp.security import validate_mcp_endpoint
@@ -22,7 +22,7 @@ class MCPToolCall(BaseModel):
 
 @router.post("/servers")
 async def add_server(payload: MCPServerCreate, db: AsyncSession = Depends(get_db),
-                     ctx: UserContext = Depends(current_user)):
+                     ctx: UserContext = Depends(require_permissions("mcp.register"))):
     try:
         endpoint = validate_mcp_endpoint(str(payload.endpoint))
     except ValueError as exc:
@@ -33,7 +33,7 @@ async def add_server(payload: MCPServerCreate, db: AsyncSession = Depends(get_db
     return {"id": row.id, "server_name": row.server_name, "status": row.status}
 
 @router.get("/servers")
-async def list_servers(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+async def list_servers(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("mcp.read"))):
     rows = await db.scalars(select(MCPServer).where(
         MCPServer.tenant_id == ctx.tenant_id, MCPServer.owner_user_id == ctx.user_id))
     return [{"id": x.id, "server_name": x.server_name, "endpoint": x.endpoint, "status": x.status}
@@ -41,7 +41,7 @@ async def list_servers(db: AsyncSession = Depends(get_db), ctx: UserContext = De
 
 @router.get("/servers/{server_id}/tools")
 async def list_server_tools(server_id: int, db: AsyncSession = Depends(get_db),
-                            ctx: UserContext = Depends(current_user)):
+                            ctx: UserContext = Depends(require_permissions("mcp.read"))):
     server = await db.scalar(select(MCPServer).where(
         MCPServer.id == server_id, MCPServer.tenant_id == ctx.tenant_id,
         MCPServer.owner_user_id == ctx.user_id))
@@ -60,7 +60,7 @@ async def list_server_tools(server_id: int, db: AsyncSession = Depends(get_db),
 
 @router.post("/servers/{server_id}/tools/call")
 async def call_server_tool(server_id: int, payload: MCPToolCall,
-                           db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+                           db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("mcp.execute"))):
     server = await db.scalar(select(MCPServer).where(
         MCPServer.id == server_id, MCPServer.tenant_id == ctx.tenant_id,
         MCPServer.owner_user_id == ctx.user_id))

@@ -3,7 +3,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.core.dependencies import current_user, UserContext
+from app.core.dependencies import require_permissions, UserContext
+from app.security.rbac import has_permissions
 from app.core.database import get_db
 from app.models.advanced import Automation
 
@@ -15,7 +16,7 @@ class AutomationCreate(BaseModel):
     enabled: bool = True
 
 @router.get("")
-async def list_automations(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+async def list_automations(db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("automation.read"))):
     rows = await db.scalars(select(Automation).where(
         Automation.tenant_id == ctx.tenant_id, Automation.user_id == ctx.user_id))
     return [{"id": x.id, "name": x.name, "interval_seconds": x.interval_seconds,
@@ -23,7 +24,7 @@ async def list_automations(db: AsyncSession = Depends(get_db), ctx: UserContext 
 
 @router.post("")
 async def create_automation(payload: AutomationCreate, db: AsyncSession = Depends(get_db),
-                            ctx: UserContext = Depends(current_user)):
+                            ctx: UserContext = Depends(require_permissions("automation.write", "task.create", "agent.execute"))):
     item = Automation(tenant_id=ctx.tenant_id, user_id=ctx.user_id, name=payload.name,
         trigger_type="interval", interval_seconds=payload.interval_seconds,
         next_run_at=datetime.now(timezone.utc)+timedelta(seconds=payload.interval_seconds),
@@ -33,16 +34,18 @@ async def create_automation(payload: AutomationCreate, db: AsyncSession = Depend
 
 @router.patch("/{automation_id}")
 async def toggle_automation(automation_id: int, enabled: bool,
-                            db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(current_user)):
+                            db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("automation.write"))):
     item = await db.scalar(select(Automation).where(Automation.id == automation_id,
         Automation.tenant_id == ctx.tenant_id, Automation.user_id == ctx.user_id))
     if not item: raise HTTPException(404, "Automation not found")
+    if enabled and not has_permissions(ctx.permissions, "task.create", "agent.execute"):
+        raise HTTPException(403, "Missing required permission")
     item.enabled = enabled; await db.commit()
     return {"id": item.id, "enabled": item.enabled}
 
 @router.delete("/{automation_id}")
 async def delete_automation(automation_id: int, db: AsyncSession = Depends(get_db),
-                            ctx: UserContext = Depends(current_user)):
+                            ctx: UserContext = Depends(require_permissions("automation.write"))):
     item = await db.scalar(select(Automation).where(Automation.id == automation_id,
         Automation.tenant_id == ctx.tenant_id, Automation.user_id == ctx.user_id))
     if not item: raise HTTPException(404, "Automation not found")

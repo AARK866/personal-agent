@@ -35,4 +35,5 @@ async def login_api(payload: LoginRequest, db: AsyncSession = Depends(get_db)):
 @router.get("/me")
 async def me(ctx: UserContext = Depends(current_user)):
     return {"id": ctx.user_id, "tenant_id": ctx.tenant_id,
-            "tenant_code": ctx.tenant_code, "roles": ctx.roles}
+            "tenant_code": ctx.tenant_code, "roles": ctx.roles,
+            "permissions": sorted(set(ctx.permissions))}
