@@ -16,6 +16,20 @@ def build_chat_model():
         streaming=True,
     )
 
+def text_content(content) -> str:
+    """Extract assistant text, never stringify tool/reasoning/metadata blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block if isinstance(block, str) else block["text"]
+            for block in content
+            if isinstance(block, str) or (isinstance(block, dict)
+                and block.get("type") == "text" and isinstance(block.get("text"), str))
+        )
+    return ""
+
+
 async def response_node(state: AgentState):
     model = build_chat_model()
     system_prompt = state.get("system_prompt") or (
@@ -31,4 +45,4 @@ async def response_node(state: AgentState):
             messages.append(AIMessage(content=content))
     messages.append(HumanMessage(content=state["user_input"]))
     result = await model.ainvoke(messages)
-    return {"final_result": str(result.content), "execution_status": "completed"}
+    return {"final_result": text_content(result.content), "execution_status": "completed"}

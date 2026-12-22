@@ -288,14 +288,18 @@ async def test_chat_cannot_bypass_memory_permissions(env, monkeypatch, stream):
     monkeypatch.setattr(conversations.memory_service, "extract_from_conversation", write)
     monkeypatch.setattr(conversations, "SessionLocal", env.sessions)
 
+    from app.agents import graph
+    from langchain_core.messages import AIMessageChunk
+
     class FakeGraph:
         async def ainvoke(self, *args, **kwargs):
-            return {"final_result": "answer"}
+            return {"final_result": "answer", "execution_status": "completed"}
 
         async def astream(self, *args, **kwargs):
-            yield SimpleNamespace(content="answer"), {}
+            yield "messages", (AIMessageChunk(content="answer"), {"langgraph_node": "response"})
+            yield "updates", {"response": {"final_result": "answer", "execution_status": "completed"}}
 
-    monkeypatch.setattr(conversations, "get_agent_graph", AsyncMock(return_value=FakeGraph()))
+    monkeypatch.setattr(graph, "get_agent_graph", AsyncMock(return_value=FakeGraph()))
     path = BASE + f"/conversations/{env.conv_id}/" + ("stream" if stream else "messages")
     response = await call(env, "POST", path, headers=env.member, json={"content": "test"})
     assert response.status_code == 200
@@ -328,7 +332,7 @@ async def test_queued_task_rechecks_grants_and_agent_ownership(env, monkeypatch)
     from app.models.task import TaskEvent
 
     monkeypatch.setattr(database, "SessionLocal", env.sessions)
-    fake_graph = SimpleNamespace(ainvoke=AsyncMock(return_value={"final_result": "ok"}))
+    fake_graph = SimpleNamespace(ainvoke=AsyncMock(return_value={"final_result": "ok", "execution_status": "completed"}))
     lookup = AsyncMock(return_value=fake_graph)
     monkeypatch.setattr(graph, "get_agent_graph", lookup)
     role = await role_for(env, ["task.create", "agent.execute"])
@@ -394,3 +398,102 @@ async def test_scheduler_skips_due_rules_without_live_grants(env, monkeypatch):
             AuditLog.action == "automation.authorization_denied",
             AuditLog.resource_id == str(denied)
         )) is not None
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_empty_runtime_result_and_clears_error_after_retry(env, monkeypatch):
+    from app.core import database
+    from app.agents import graph
+    from app.agents.runtime import RuntimeExecutionError
+    from app.tasks.jobs import _execute_agent_task
+    from app.models.task import TaskEvent
+
+    monkeypatch.setattr(database, "SessionLocal", env.sessions)
+    fake = SimpleNamespace(ainvoke=AsyncMock(side_effect=[
+        {"execution_status": "completed", "final_result": "  "},
+        {"execution_status": "completed", "final_result": "answer"},
+    ]))
+    monkeypatch.setattr(graph, "get_agent_graph", AsyncMock(return_value=fake))
+    await role_for(env, ["task.create", "agent.execute"])
+    async with env.sessions() as db:
+        task = Task(tenant_id=env.tenant_id, user_id=env.member_id, task_name="Run",
+                    agent_id=env.own_agent)
+        db.add(task)
+        await db.commit()
+        task_id = task.id
+    with pytest.raises(RuntimeExecutionError, match="empty_answer"):
+        await _execute_agent_task(task_id)
+    async with env.sessions() as db:
+        task = await db.get(Task, task_id)
+        assert task.status == "failed" and task.result_data == {}
+        assert task.retry_count == 1 and "empty_answer" in task.error_message
+    assert (await _execute_agent_task(task_id))["status"] == "completed"
+    async with env.sessions() as db:
+        task = await db.get(Task, task_id)
+        assert task.error_message is None and task.result_data == {"answer": "answer"}
+        events = list(await db.scalars(select(TaskEvent.event_type).where(
+            TaskEvent.task_id == task_id).order_by(TaskEvent.id)))
+        assert events == ["started", "failed", "started", "completed"]
+    assert fake.ainvoke.await_count == 2
+    assert fake.ainvoke.await_args.args[0]["task_id"] == task_id
+    assert fake.ainvoke.await_args.args[0]["conversation_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_legacy_turn_uses_runtime_without_bypassing_auth(env, monkeypatch):
+    from fastapi import HTTPException
+    from app.agents import graph
+    from app.core.dependencies import load_user_context
+    from app.services.agent_service import run_turn
+
+    fake = SimpleNamespace(ainvoke=AsyncMock(return_value={
+        "execution_status": "completed", "final_result": "legacy answer",
+    }))
+    monkeypatch.setattr(graph, "get_agent_graph", AsyncMock(return_value=fake))
+    async with env.sessions() as db:
+        conv = await db.get(Conversation, env.conv_id)
+        member = await load_user_context(db, env.tenant_id, env.member_id)
+        with pytest.raises(HTTPException) as exc:
+            await run_turn(db, member, conv, "denied")
+        assert exc.value.status_code == 403
+    await role_for(env, ["conversation.write", "agent.execute"])
+    async with env.sessions() as db:
+        conv = await db.get(Conversation, env.conv_id)
+        foreign = await load_user_context(db, env.foreign_tenant_id, env.foreign_id)
+        with pytest.raises(HTTPException) as exc:
+            await run_turn(db, foreign, conv, "denied")
+        assert exc.value.status_code == 404
+        fake.ainvoke.assert_not_awaited()
+        member = await load_user_context(db, env.tenant_id, env.member_id)
+        assert await run_turn(db, member, conv, "legacy input") == "legacy answer"
+        fake.ainvoke.assert_awaited_once()
+        rows = list(await db.scalars(select(Message).where(
+            Message.conversation_id == env.conv_id).order_by(Message.id)))
+        assert [(m.role, m.content) for m in rows] == [
+            ("user", "legacy input"), ("assistant", "legacy answer"),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_sse_partial_answer_is_not_persisted(env, monkeypatch):
+    from app.agents import graph
+    from langchain_core.messages import AIMessageChunk
+
+    await role_for(env, ["conversation.write", "agent.execute", "conversation.read"])
+    monkeypatch.setattr(conversations, "SessionLocal", env.sessions)
+
+    class PartialGraph:
+        async def astream(self, *args, **kwargs):
+            yield "messages", (AIMessageChunk(content="partial"), {"langgraph_node": "response"})
+            raise RuntimeError("private-provider-body")
+
+    monkeypatch.setattr(graph, "get_agent_graph", AsyncMock(return_value=PartialGraph()))
+    path = BASE + f"/conversations/{env.conv_id}"
+    response = await call(env, "POST", path + "/stream", headers=env.member,
+                          json={"content": "question", "enable_memory": False})
+    assert response.status_code == 200
+    assert "event: token" in response.text and "event: error" in response.text
+    assert "event: done" in response.text and "event: completed" not in response.text
+    assert "private-provider-body" not in response.text
+    history = (await call(env, "GET", path + "/messages", headers=env.member)).json()
+    assert [(m["role"], m["content"]) for m in history] == [("user", "question")]

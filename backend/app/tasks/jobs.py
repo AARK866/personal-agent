@@ -12,7 +12,7 @@ async def _execute_agent_task(task_id: int):
     from app.core.database import SessionLocal
     from app.models.task import Task, TaskEvent
     from app.models.agent import Agent
-    from app.agents.graph import get_agent_graph
+    from app.agents.runtime import ExecutionInput, RuntimeExecutionError, agent_runtime
     from app.core.dependencies import load_user_context
     from app.security.rbac import has_permissions
     from app.security.audit import write_audit
@@ -48,25 +48,28 @@ async def _execute_agent_task(task_id: int):
         db.add(TaskEvent(task_id=task.id, event_type="started", event_data={"worker_id": self_worker()}))
         await db.commit()
         try:
-            graph = await get_agent_graph()
-            result = await graph.ainvoke({
-                "tenant_id": task.tenant_id, "user_id": task.user_id,
-                "conversation_id": 0, "user_input": task.input_data.get("prompt", task.task_name),
-                "system_prompt": agent.system_prompt if agent else "你是一个可靠的个人助理。",
-                "history": [], "execution_status": "running"
-            }, config={"configurable": {"thread_id": f"task-{task.id}"}})
+            result = await agent_runtime.invoke(ExecutionInput(
+                tenant_id=task.tenant_id, user_id=task.user_id, task_id=task.id,
+                agent_id=agent.id if agent else None,
+                user_input=task.input_data.get("prompt", task.task_name),
+                system_prompt=agent.system_prompt if agent else "你是一个可靠的个人助理。",
+            ))
             task.status = "completed"
-            task.result_data = {"answer": result.get("final_result", "")}
+            task.error_message = None
+            task.result_data = {"answer": result.answer}
             db.add(TaskEvent(task_id=task.id, event_type="completed", event_data={"result": task.result_data}))
             await db.commit()
             return {"task_id": task.id, "status": task.status}
         except Exception as exc:
             task.status = "failed"
             task.retry_count += 1
-            task.error_message = str(exc)[:2000]
+            task.error_message = str(exc) if isinstance(exc, RuntimeExecutionError) else "Task execution failed"
+            task.result_data = {}
             db.add(TaskEvent(task_id=task.id, event_type="failed", event_data={"error": task.error_message}))
             await db.commit()
-            raise
+            if isinstance(exc, RuntimeExecutionError):
+                raise
+            raise RuntimeExecutionError("task_error") from None
 
 def self_worker():
     import os
