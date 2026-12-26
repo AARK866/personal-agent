@@ -19,7 +19,7 @@ class ModelOverrides(BaseModel):
 class ResolvedModelConfig:
     model: str
     temperature: float
-    max_tokens: int | None
+    max_tokens: int
     timeout: int
     provider: str
     base_url: str | None
@@ -40,7 +40,7 @@ class ModelManager:
             model=values.model or settings.llm_model,
             temperature=(values.temperature if values.temperature is not None
                          else settings.llm_temperature),
-            max_tokens=values.max_tokens,
+            max_tokens=values.max_tokens or settings.llm_output_reserve_tokens,
             timeout=settings.llm_timeout_seconds,
             provider=settings.llm_provider,
             base_url=settings.llm_base_url or None,
@@ -59,8 +59,7 @@ class ModelManager:
             "max_retries": 2,
             "streaming": streaming,
         }
-        if config.max_tokens is not None:
-            kwargs["max_tokens"] = config.max_tokens
+        kwargs["max_tokens"] = config.max_tokens
         return ChatOpenAI(**kwargs)
 
 

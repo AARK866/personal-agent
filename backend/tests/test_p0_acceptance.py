@@ -221,7 +221,7 @@ async def test_bootstrap_to_langgraph_chat_and_history(env, monkeypatch):
     headers = await login(env)
     foreign = await login(env, "acceptance-b")
     mock_model = FakeListChatModel(responses=["first response", "second response"])
-    monkeypatch.setattr(nodes, "build_chat_model", lambda: mock_model)
+    monkeypatch.setattr(nodes, "build_chat_model", lambda *_args, **_kwargs: mock_model)
 
     created = await client.post(BASE + "/conversations", headers=headers)
     assert created.status_code == 200
@@ -261,7 +261,7 @@ async def test_graph_error_keeps_user_message_without_leaking_provider_detail(en
     client = env.client
     cid = (await client.post(BASE + "/conversations", headers=headers)).json()["id"]
 
-    def broken_model():
+    def broken_model(*_args, **_kwargs):
         raise RuntimeError("private-provider-detail: not-for-client")
 
     monkeypatch.setattr(nodes, "build_chat_model", broken_model)
@@ -276,3 +276,62 @@ async def test_graph_error_keeps_user_message_without_leaking_provider_detail(en
         assert response.status_code == 502
     history = (await client.get(path + "/messages", headers=headers)).json()
     assert [(m["role"], m["content"]) for m in history] == [("user", "test error")]
+
+
+@pytest.mark.asyncio
+async def test_day10_history_loader_filters_scope_and_caps_rows(env, monkeypatch):
+    """Even inconsistent message rows must not enter another user's context."""
+    from app.agents.history_summary import MAX_HISTORY_MESSAGES
+    from app.services.conversation_history import load_conversation_history
+    from app.core.config import settings
+
+    await seed(env)
+    await seed(env, config("acceptance-b"))
+    headers = await login(env)
+    client = env.client
+    cid = (await client.post(BASE + "/conversations", headers=headers)).json()["id"]
+    other_cid = (await client.post(BASE + "/conversations", headers=headers)).json()["id"]
+
+    async with env.sessions.begin() as db:
+        conv = await db.get(Conversation, cid)
+        foreign = await db.scalar(select(Tenant).where(Tenant.tenant_code == "acceptance-b"))
+        member = await create_user(db, tenant_id=conv.tenant_id, username="member", password=PASSWORD)
+        scope = {"tenant_id": conv.tenant_id, "user_id": conv.user_id, "conversation_id": cid}
+        for i in range(MAX_HISTORY_MESSAGES + 5):
+            db.add(Message(**scope, role="user", content=f"own message {i}"))
+        await db.flush()
+        db.add_all([
+            Message(**(scope | {"tenant_id": foreign.id}), role="user", content="foreign tenant secret"),
+            Message(**(scope | {"user_id": member.id}), role="user", content="foreign user secret"),
+            Message(**(scope | {"conversation_id": other_cid}), role="user", content="other conversation secret"),
+            Message(**scope, role="system", content="untrusted role secret"),
+        ])
+        await db.flush()
+        history = await load_conversation_history(db, **scope)
+        assert [item["content"] for item in history] == [
+            f"own message {i}" for i in range(5, MAX_HISTORY_MESSAGES + 5)
+        ]
+
+    monkeypatch.setattr(settings, "llm_context_window_tokens", 8192)
+    monkeypatch.setattr(settings, "llm_output_reserve_tokens", 1024)
+    monkeypatch.setattr(settings, "llm_history_summary_tokens", 512)
+    captured = []
+
+    class CapturingModel:
+        async def ainvoke(self, messages):
+            from langchain_core.messages import AIMessage
+            captured.append(messages)
+            return AIMessage(content="answer")
+
+    monkeypatch.setattr(nodes, "build_chat_model", lambda *_: CapturingModel())
+    path = f"{BASE}/conversations/{cid}"
+    result = await client.post(path + "/messages", headers=headers,
+                               json={"content": "first", "enable_memory": False})
+    assert result.status_code == 200, result.text
+    stream = await client.post(path + "/stream", headers=headers,
+                               json={"content": "second", "enable_memory": False})
+    assert [kind for kind, _ in sse_events(stream.text)][-2:] == ["completed", "done"]
+    assert len(captured) == 2
+    for prompt in captured:
+        assert prompt[1].content.startswith("较早历史对话摘录")
+        assert all("secret" not in message.content for message in prompt)

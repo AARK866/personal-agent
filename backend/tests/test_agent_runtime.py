@@ -56,14 +56,14 @@ def test_input_validation(changes):
 
 
 def test_state_is_scoped_and_history_copied_and_bounded():
-    history = [{"role": "user", "content": str(i)} for i in range(25)]
+    history = [{"role": "user", "content": str(i)} for i in range(105)]
     inp = request(history=history, model_overrides={"model": "tenant-model", "temperature": 0.3})
     state = inp.to_state("run-test")
     assert state["run_id"] == "run-test"
     assert state["execution_status"] == "running"
     assert state["model_overrides"] == {"model": "tenant-model", "temperature": 0.3}
     assert state["tenant_id"] == 1 and state["user_id"] == 2
-    assert [item["content"] for item in state["history"]] == [str(i) for i in range(5, 25)]
+    assert [item["content"] for item in state["history"]] == [str(i) for i in range(5, 105)]
     state["history"][0]["content"] = "mutated"
     assert inp.to_state("other")["history"][0]["content"] == "5"
     assert inp.thread_id == "tenant-1-user-2-conversation-4"

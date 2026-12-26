@@ -1,6 +1,6 @@
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from app.agents.context import context_builder
-from app.agents.model_manager import model_manager
+from app.agents.model_manager import ModelOverrides, model_manager
 from app.agents.state import AgentState
 
 
@@ -23,13 +23,17 @@ def text_content(content) -> str:
 
 
 async def response_node(state: AgentState):
+    overrides = ModelOverrides.model_validate(state.get("model_overrides") or {})
     context = context_builder.build(
         system_prompt=state.get("system_prompt"),
         history=state.get("history", []),
         user_input=state["user_input"],
+        output_tokens=overrides.max_tokens,
     )
     model = build_chat_model(state.get("model_overrides"))
     messages = [SystemMessage(content=context.system_prompt)]
+    if context.history_summary:
+        messages.append(HumanMessage(content=context.history_summary))
     for item in context.history:
         if item["role"] == "user":
             messages.append(HumanMessage(content=item["content"]))
@@ -44,5 +48,6 @@ async def response_node(state: AgentState):
             "estimated_input_tokens": context.estimated_input_tokens,
             "input_token_budget": context.input_token_budget,
             "dropped_history_messages": context.dropped_history_messages,
+            "summarized_history_messages": context.summarized_history_messages,
         },
     }

@@ -13,6 +13,7 @@ from app.models.agent import Conversation, Message, Agent
 from app.schemas.agent import MessageCreate
 from app.agents.runtime import ExecutionInput, TokenEvent, agent_runtime
 from app.memory.service import memory_service
+from app.services.conversation_history import load_conversation_history
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/conversations", tags=["conversations"])
@@ -86,11 +87,9 @@ async def _prepare_turn(db, conversation_id: int, payload: MessageCreate, ctx: U
     ))
     if not agent:
         raise HTTPException(404, "Agent not found")
-    history_rows = await db.scalars(select(Message).where(
-        Message.conversation_id == conv.id, Message.tenant_id == ctx.tenant_id,
-        Message.user_id == ctx.user_id
-    ).order_by(Message.id.desc()).limit(20))
-    history = [{"role": m.role, "content": m.content} for m in reversed(list(history_rows)) if m.role in {"user", "assistant"}]
+    history = await load_conversation_history(
+        db, conversation_id=conv.id, tenant_id=ctx.tenant_id, user_id=ctx.user_id,
+    )
     memory_rows = await memory_service.search(db, ctx.tenant_id, ctx.user_id, payload.content, top_k=5) if (
         payload.enable_memory and has_permissions(ctx.permissions, "memory.read")
     ) else []

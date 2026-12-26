@@ -3,6 +3,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.agent import Agent, Conversation, Message
 from app.agents.runtime import ExecutionInput, agent_runtime
+from app.services.conversation_history import load_conversation_history
 from app.security.rbac import has_permissions
 from fastapi import HTTPException
 from app.core.dependencies import UserContext
@@ -47,15 +48,14 @@ async def run_turn(db: AsyncSession, ctx: UserContext, conversation: Conversatio
         Agent.owner_user_id == ctx.user_id, Agent.status == "active"))
     if agent is None:
         raise HTTPException(404, "Agent not found")
-    history_rows = await db.scalars(select(Message).where(
-        Message.conversation_id == conv.id, Message.tenant_id == ctx.tenant_id,
-        Message.user_id == ctx.user_id).order_by(Message.id.desc()).limit(20))
+    history = await load_conversation_history(
+        db, conversation_id=conv.id, tenant_id=ctx.tenant_id, user_id=ctx.user_id,
+    )
     request = ExecutionInput(
         tenant_id=ctx.tenant_id, user_id=ctx.user_id, agent_id=agent.id,
         conversation_id=conv.id, user_input=content, system_prompt=agent.system_prompt,
         model_overrides=agent.model_config_json or {},
-        history=[{"role": item.role, "content": item.content}
-                 for item in reversed(list(history_rows)) if item.role in {"user", "assistant"}],
+        history=history,
     )
     db.add(Message(tenant_id=ctx.tenant_id, conversation_id=conv.id,
                    user_id=ctx.user_id, role="user", content=content))

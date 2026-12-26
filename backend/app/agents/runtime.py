@@ -15,6 +15,7 @@ from langchain_core.messages import AIMessage
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.agents import graph
+from app.agents.history_summary import MAX_HISTORY_MESSAGES
 from app.agents.nodes import text_content
 from app.agents.state import AgentState
 
@@ -59,7 +60,7 @@ class ExecutionInput(BaseModel):
             "task_id": self.task_id, "user_input": self.user_input,
             "system_prompt": self.system_prompt,
             "model_overrides": dict(self.model_overrides),
-            "history": [message.model_dump() for message in self.history[-20:]],
+            "history": [message.model_dump() for message in self.history[-MAX_HISTORY_MESSAGES:]],
             "execution_status": "running",
         }
 
