@@ -1,9 +1,10 @@
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.models.agent import Agent, Conversation, Message
+from app.models.agent import Agent, Conversation
 from app.agents.runtime import ExecutionInput, agent_runtime
 from app.services.conversation_history import load_conversation_history
+from app.services.conversation_turn import save_user_message, save_assistant_message
 from app.security.rbac import has_permissions
 from fastapi import HTTPException
 from app.core.dependencies import UserContext
@@ -57,11 +58,10 @@ async def run_turn(db: AsyncSession, ctx: UserContext, conversation: Conversatio
         model_overrides=agent.model_config_json or {},
         history=history,
     )
-    db.add(Message(tenant_id=ctx.tenant_id, conversation_id=conv.id,
-                   user_id=ctx.user_id, role="user", content=content))
-    await db.commit()
+    user_message_id = await save_user_message(db, conv, content)
     result = await agent_runtime.invoke(request)
-    db.add(Message(tenant_id=ctx.tenant_id, conversation_id=conv.id,
-                   user_id=ctx.user_id, role="assistant", content=result.answer))
-    await db.commit()
+    await save_assistant_message(
+        db, tenant_id=ctx.tenant_id, user_id=ctx.user_id, conversation_id=conv.id,
+        user_message_id=user_message_id, result=result,
+    )
     return result.answer

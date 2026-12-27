@@ -1,6 +1,4 @@
 import asyncio
-from contextlib import aclosing
-import json
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -11,7 +9,9 @@ from app.core.dependencies import require_permissions, UserContext
 from app.security.rbac import has_permissions
 from app.models.agent import Conversation, Message, Agent
 from app.schemas.agent import MessageCreate
-from app.agents.runtime import ExecutionInput, TokenEvent, agent_runtime
+from app.agents.runtime import ExecutionInput, agent_runtime
+from app.services.chat_stream import DisconnectAwareStreamingResponse, SSE_HEADERS, sse_event, stream_turn
+from app.services.conversation_turn import save_user_message, save_assistant_message
 from app.memory.service import memory_service
 from app.services.conversation_history import load_conversation_history
 
@@ -67,17 +67,44 @@ async def create_conversation(agent_id: int | None = Query(default=None), title:
     await db.refresh(item)
     return {"id": item.id, "title": item.title, "agent_id": item.agent_id}
 
+def _serialize_message(item):
+    return {"id": item.id, "role": item.role, "content": item.content,
+            "created_at": item.created_at.isoformat() if item.created_at else None}
+
+
+def _scoped_messages(conversation_id: int, ctx: UserContext):
+    return select(Message).where(
+        Message.tenant_id == ctx.tenant_id, Message.user_id == ctx.user_id,
+        Message.conversation_id == conversation_id,
+    )
+
+
 @router.get("/{conversation_id}/messages")
 async def messages(conversation_id: int, db: AsyncSession = Depends(get_db),
                    ctx: UserContext = Depends(require_permissions("conversation.read"))):
+    # Preserve the existing array response for older API clients.
     await _owned_conversation(db, conversation_id, ctx)
-    rows = await db.scalars(select(Message).where(
-        Message.tenant_id == ctx.tenant_id, Message.user_id == ctx.user_id,
-        Message.conversation_id == conversation_id,
-    ).order_by(Message.id))
-    return [{"id": x.id, "role": x.role, "content": x.content,
-             "created_at": x.created_at.isoformat() if getattr(x, "created_at", None) else None}
-            for x in rows]
+    rows = await db.scalars(_scoped_messages(conversation_id, ctx).order_by(Message.id))
+    return [_serialize_message(x) for x in rows]
+
+
+@router.get("/{conversation_id}/messages/page")
+async def page_messages(
+    conversation_id: int, limit: int = Query(default=30, ge=1, le=100),
+    before_id: int | None = Query(default=None, gt=0, le=2**63 - 1),
+    db: AsyncSession = Depends(get_db),
+    ctx: UserContext = Depends(require_permissions("conversation.read")),
+):
+    await _owned_conversation(db, conversation_id, ctx)
+    query = _scoped_messages(conversation_id, ctx)
+    if before_id is not None:
+        query = query.where(Message.id < before_id)
+    rows = list(await db.scalars(query.order_by(Message.id.desc()).limit(limit + 1)))
+    has_more = len(rows) > limit
+    items = list(reversed(rows[:limit]))
+    return {"items": [_serialize_message(x) for x in items], "has_more": has_more,
+            "next_before_id": items[0].id if has_more else None}
+
 
 async def _prepare_turn(db, conversation_id: int, payload: MessageCreate, ctx: UserContext):
     conv = await _owned_conversation(db, conversation_id, ctx)
@@ -109,78 +136,69 @@ async def _prepare_turn(db, conversation_id: int, payload: MessageCreate, ctx: U
     return conv, request
 
 
+async def _extract_memory_best_effort(tenant_id, user_id, conv_id, text):
+    try:
+        async with SessionLocal() as session:
+            await memory_service.extract_from_conversation(session, tenant_id, user_id, conv_id, text)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Chat memory processing failed: %s", type(exc).__name__)
+
+
 @router.post("/{conversation_id}/messages")
 async def send_message(conversation_id: int, payload: MessageCreate,
                        db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("conversation.write", "agent.execute"))):
     conv, request = await _prepare_turn(db, conversation_id, payload, ctx)
-    db.add(Message(tenant_id=ctx.tenant_id, conversation_id=conv.id, user_id=ctx.user_id,
-                   role="user", content=payload.content))
-    await db.commit()
+    user_message_id = await save_user_message(db, conv, payload.content)
     try:
         result = await agent_runtime.invoke(request)
-        answer = result.answer
+        await save_assistant_message(
+            db, tenant_id=ctx.tenant_id, user_id=ctx.user_id, conversation_id=conv.id,
+            user_message_id=user_message_id, result=result,
+        )
     except Exception as exc:
         logger.warning("Agent execution failed: %s", type(exc).__name__)
         raise HTTPException(502, "Agent 执行失败，请稍后重试") from None
-    db.add(Message(tenant_id=ctx.tenant_id, conversation_id=conv.id, user_id=ctx.user_id,
-                   role="assistant", content=answer))
-    if conv.title == "新对话":
-        conv.title = payload.content[:40]
-    await db.commit()
     if payload.enable_memory and has_permissions(ctx.permissions, "memory.write"):
-        await memory_service.extract_from_conversation(db, ctx.tenant_id, ctx.user_id, conv.id, payload.content + "\n" + answer)
-    return {"answer": answer, "status": "completed"}
+        await _extract_memory_best_effort(
+            ctx.tenant_id, ctx.user_id, conv.id, payload.content + "\n" + result.answer)
+    return {"answer": result.answer, "status": "completed"}
+
 
 @router.post("/{conversation_id}/stream")
 async def stream_message(conversation_id: int, payload: MessageCreate,
                          db: AsyncSession = Depends(get_db), ctx: UserContext = Depends(require_permissions("conversation.write", "agent.execute"))):
     conv, request = await _prepare_turn(db, conversation_id, payload, ctx)
-    user_message = Message(tenant_id=ctx.tenant_id, conversation_id=conv.id,
-                           user_id=ctx.user_id, role="user", content=payload.content)
-    db.add(user_message)
-    if conv.title == "新对话":
-        conv.title = payload.content[:40]
-    await db.commit()
+    user_message_id = await save_user_message(db, conv, payload.content)
     tenant_id, user_id, conv_id = ctx.tenant_id, ctx.user_id, conv.id
 
+    async def persist(result):
+        async with SessionLocal() as session:
+            return await save_assistant_message(
+                session, tenant_id=tenant_id, user_id=user_id, conversation_id=conv_id,
+                user_message_id=user_message_id, result=result,
+            )
+
+    async def after_commit(result):
+        await _extract_memory_best_effort(
+            tenant_id, user_id, conv_id, payload.content + "\n" + result.answer)
+
     can_write_memory = payload.enable_memory and has_permissions(ctx.permissions, "memory.write")
+    return DisconnectAwareStreamingResponse(
+        stream_turn(agent_runtime.stream(request), conversation_id=conv_id,
+                    user_message_id=user_message_id, persist=persist,
+                    after_commit=after_commit if can_write_memory else None),
+        media_type="text/event-stream", headers=SSE_HEADERS,
+    )
 
-    async def event_stream():
-        try:
-            result = None
-            async with aclosing(agent_runtime.stream(request)) as events:
-                async for event in events:
-                    if isinstance(event, TokenEvent):
-                        yield f"event: token\ndata: {json.dumps({'content': event.content}, ensure_ascii=False)}\n\n"
-                    else:
-                        result = event
-            if result is None:
-                raise RuntimeError("Runtime did not complete")
-            answer = result.answer
-            async with SessionLocal() as session:
-                session.add(Message(tenant_id=tenant_id, conversation_id=conv_id,
-                    user_id=user_id, role="assistant", content=answer))
-                await session.commit()
-                if can_write_memory:
-                    await memory_service.extract_from_conversation(session, tenant_id, user_id, conv_id,
-                        payload.content + "\n" + answer)
-            yield f"event: completed\ndata: {json.dumps({'conversation_id': conv_id}, ensure_ascii=False)}\n\n"
-        except asyncio.CancelledError:
-            # 客户端断开时不再向已关闭的连接写事件。
-            raise
-        except Exception as exc:
-            logger.warning("Streaming Agent execution failed: %s", type(exc).__name__)
-            yield f"event: error\ndata: {json.dumps({'message': 'Agent 执行失败，请稍后重试'}, ensure_ascii=False)}\n\n"
-        yield "event: done\ndata: {}\n\n"
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
-                 "Connection": "keep-alive"})
 
 @router.get("/{conversation_id}/events")
 async def conversation_events(conversation_id: int, db: AsyncSession = Depends(get_db),
                               ctx: UserContext = Depends(require_permissions("conversation.read"))):
     await _owned_conversation(db, conversation_id, ctx)
+
     async def stream():
-        yield f"event: connected\ndata: {json.dumps({'conversation_id': conversation_id})}\n\n"
-    return StreamingResponse(stream(), media_type="text/event-stream")
+        yield sse_event("connected", {"conversation_id": conversation_id})
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers=SSE_HEADERS)

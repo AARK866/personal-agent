@@ -12,6 +12,8 @@ export const getApprovals = () => http.get('/approvals')
 export const getConversations = () => http.get('/conversations')
 export const createConversation = () => http.post('/conversations')
 export const getMessages = (id: number) => http.get(`/conversations/${id}/messages`)
+export const getMessagePage = (id: number, beforeId?: number, limit = 30) =>
+  http.get(`/conversations/${id}/messages/page`, { params: { limit, before_id: beforeId } })
 
 export const updateMemory = (id:number,data:any) => http.put(`/memories/${id}`,data)
 export const deleteMemory = (id:number) => http.delete(`/memories/${id}`)

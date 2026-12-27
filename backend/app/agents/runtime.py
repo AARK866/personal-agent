@@ -6,7 +6,6 @@ This runtime has no database dependency or persistent checkpointer.
 import asyncio
 import logging
 from contextlib import aclosing
-from dataclasses import dataclass
 from time import perf_counter
 from typing import AsyncIterator, Literal
 from uuid import uuid4
@@ -15,6 +14,7 @@ from langchain_core.messages import AIMessage
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.agents import graph
+from app.agents.events import ExecutionResult, TokenEvent
 from app.agents.history_summary import MAX_HISTORY_MESSAGES
 from app.agents.nodes import text_content
 from app.agents.state import AgentState
@@ -63,19 +63,6 @@ class ExecutionInput(BaseModel):
             "history": [message.model_dump() for message in self.history[-MAX_HISTORY_MESSAGES:]],
             "execution_status": "running",
         }
-
-
-@dataclass(frozen=True)
-class ExecutionResult:
-    run_id: str
-    answer: str
-    elapsed_ms: int
-    status: Literal["completed"] = "completed"
-
-
-@dataclass(frozen=True)
-class TokenEvent:
-    content: str
 
 
 class RuntimeExecutionError(RuntimeError):

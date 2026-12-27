@@ -335,3 +335,91 @@ async def test_day10_history_loader_filters_scope_and_caps_rows(env, monkeypatch
     for prompt in captured:
         assert prompt[1].content.startswith("较早历史对话摘录")
         assert all("secret" not in message.content for message in prompt)
+
+
+@pytest.mark.asyncio
+async def test_day11_message_cursor_pagination_and_scope(env):
+    await seed(env)
+    await seed(env, config("acceptance-b"))
+    headers = await login(env)
+    foreign = await login(env, "acceptance-b")
+    client = env.client
+    cid = (await client.post(BASE + "/conversations", headers=headers)).json()["id"]
+    other_cid = (await client.post(BASE + "/conversations", headers=headers)).json()["id"]
+    async with env.sessions.begin() as db:
+        conv = await db.get(Conversation, cid)
+        foreign_tenant = await db.scalar(select(Tenant).where(Tenant.tenant_code == "acceptance-b"))
+        member = await create_user(db, tenant_id=conv.tenant_id, username="member", password=PASSWORD)
+        scope = {"tenant_id": conv.tenant_id, "user_id": conv.user_id, "conversation_id": cid}
+        for i in range(7):
+            db.add(Message(**scope, role="user", content=f"own-{i}"))
+        db.add_all([
+            Message(**(scope | {"tenant_id": foreign_tenant.id}), role="user", content="foreign tenant"),
+            Message(**(scope | {"user_id": member.id}), role="user", content="foreign user"),
+            Message(**(scope | {"conversation_id": other_cid}), role="user", content="other conversation"),
+        ])
+
+    path = f"{BASE}/conversations/{cid}/messages/page"
+    assert (await client.get(path, headers=foreign)).status_code == 404
+    assert (await client.get(path, headers=headers, params={"limit": 101})).status_code == 422
+    assert (await client.get(path, headers=headers, params={"before_id": 0})).status_code == 422
+    collected = []
+    cursor = None
+    while True:
+        params = {"limit": 3}
+        if cursor is not None:
+            params["before_id"] = cursor
+        response = await client.get(path, headers=headers, params=params)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert len(page["items"]) <= 3
+        ids = [item["id"] for item in page["items"]]
+        assert ids == sorted(ids)
+        if cursor is not None:
+            assert all(item_id < cursor for item_id in ids)
+        collected = page["items"] + collected
+        if not page["has_more"]:
+            assert page["next_before_id"] is None
+            break
+        assert page["next_before_id"] == ids[0]
+        cursor = page["next_before_id"]
+    assert [item["content"] for item in collected] == [f"own-{i}" for i in range(7)]
+    assert len({item["id"] for item in collected}) == 7
+
+
+@pytest.mark.asyncio
+async def test_day11_reply_metadata_and_memory_failure_do_not_invalidate_reply(env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    await seed(env)
+    headers = await login(env)
+    client = env.client
+    cid = (await client.post(BASE + "/conversations", headers=headers)).json()["id"]
+    mock_model = FakeListChatModel(responses=["normal reply", "stream reply"])
+    monkeypatch.setattr(nodes, "build_chat_model", lambda *_: mock_model)
+    monkeypatch.setattr(conversations.memory_service, "search", AsyncMock(return_value=[]))
+    extract = AsyncMock(side_effect=RuntimeError("private-memory-exception"))
+    monkeypatch.setattr(conversations.memory_service, "extract_from_conversation", extract)
+
+    path = f"{BASE}/conversations/{cid}"
+    payload = {"content": "first", "enable_memory": True}
+    normal = await client.post(path + "/messages", headers=headers, json=payload)
+    assert normal.status_code == 200, normal.text
+    assert normal.json() == {"answer": "normal reply", "status": "completed"}
+    streamed = await client.post(path + "/stream", headers=headers,
+                                 json={"content": "second", "enable_memory": True})
+    assert streamed.status_code == 200 and "private-memory-exception" not in streamed.text
+    events = sse_events(streamed.text)
+    assert events[-2][0] == "completed" and events[-1] == ("done", {"status": "completed"})
+    completion = events[-2][1]
+    async with env.sessions() as db:
+        rows = list(await db.scalars(select(Message).where(Message.conversation_id == cid).order_by(Message.id)))
+        assert [(m.role, m.content) for m in rows] == [
+            ("user", "first"), ("assistant", "normal reply"),
+            ("user", "second"), ("assistant", "stream reply"),
+        ]
+        assert rows[1].metadata_json["reply_to"] == rows[0].id
+        assert rows[3].metadata_json == {"reply_to": rows[2].id, "run_id": completion["run_id"]}
+        assert completion["assistant_message_id"] == rows[3].id
+        assert completion["user_message_id"] == rows[2].id
+    assert extract.await_count == 2
