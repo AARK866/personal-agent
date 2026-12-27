@@ -16,6 +16,8 @@ class AgentState(TypedDict, total=False):
     task_id: int | None
     user_input: str
     system_prompt: str | None
+    model_overrides: dict[str, object]
+    context_usage: dict[str, int]
     history: list[HistoryItem]
     final_result: str
     execution_status: Literal["running", "completed"]

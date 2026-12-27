@@ -1,20 +1,12 @@
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
-from langchain_openai import ChatOpenAI
-from app.core.config import settings
+from app.agents.context import context_builder
+from app.agents.model_manager import model_manager
 from app.agents.state import AgentState
 
-def build_chat_model():
-    if not settings.llm_api_key:
-        raise RuntimeError("LLM_API_KEY 未配置，请在 .env 中配置模型 API Key")
-    return ChatOpenAI(
-        model=settings.llm_model,
-        api_key=settings.llm_api_key,
-        base_url=settings.llm_base_url or None,
-        temperature=settings.llm_temperature,
-        timeout=settings.llm_timeout_seconds,
-        max_retries=2,
-        streaming=True,
-    )
+
+def build_chat_model(model_config: dict | None = None):
+    return model_manager.build(model_config, streaming=True)
+
 
 def text_content(content) -> str:
     """Extract assistant text, never stringify tool/reasoning/metadata blocks."""
@@ -31,18 +23,26 @@ def text_content(content) -> str:
 
 
 async def response_node(state: AgentState):
-    model = build_chat_model()
-    system_prompt = state.get("system_prompt") or (
-        "你是一个可靠的个人智能助理。回答要准确、清晰、可执行；"
-        "如果信息不足，明确说明假设并提出必要问题。"
+    context = context_builder.build(
+        system_prompt=state.get("system_prompt"),
+        history=state.get("history", []),
+        user_input=state["user_input"],
     )
-    messages = [SystemMessage(content=system_prompt)]
-    for item in state.get("history", [])[-20:]:
-        role, content = item.get("role"), item.get("content", "")
-        if role == "user":
-            messages.append(HumanMessage(content=content))
-        elif role == "assistant":
-            messages.append(AIMessage(content=content))
-    messages.append(HumanMessage(content=state["user_input"]))
+    model = build_chat_model(state.get("model_overrides"))
+    messages = [SystemMessage(content=context.system_prompt)]
+    for item in context.history:
+        if item["role"] == "user":
+            messages.append(HumanMessage(content=item["content"]))
+        elif item["role"] == "assistant":
+            messages.append(AIMessage(content=item["content"]))
+    messages.append(HumanMessage(content=context.user_input))
     result = await model.ainvoke(messages)
-    return {"final_result": text_content(result.content), "execution_status": "completed"}
+    return {
+        "final_result": text_content(result.content),
+        "execution_status": "completed",
+        "context_usage": {
+            "estimated_input_tokens": context.estimated_input_tokens,
+            "input_token_budget": context.input_token_budget,
+            "dropped_history_messages": context.dropped_history_messages,
+        },
+    }

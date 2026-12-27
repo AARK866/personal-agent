@@ -57,10 +57,11 @@ def test_input_validation(changes):
 
 def test_state_is_scoped_and_history_copied_and_bounded():
     history = [{"role": "user", "content": str(i)} for i in range(25)]
-    inp = request(history=history)
+    inp = request(history=history, model_overrides={"model": "tenant-model", "temperature": 0.3})
     state = inp.to_state("run-test")
     assert state["run_id"] == "run-test"
     assert state["execution_status"] == "running"
+    assert state["model_overrides"] == {"model": "tenant-model", "temperature": 0.3}
     assert state["tenant_id"] == 1 and state["user_id"] == 2
     assert [item["content"] for item in state["history"]] == [str(i) for i in range(5, 25)]
     state["history"][0]["content"] = "mutated"
@@ -188,10 +189,13 @@ async def test_real_node_builds_history_and_extracts_text(monkeypatch):
     model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content=[
         {"type": "text", "text": "ok"}, {"type": "reasoning", "reasoning": "private"},
     ])))
-    monkeypatch.setattr(nodes, "build_chat_model", lambda: model)
+    monkeypatch.setattr(nodes, "build_chat_model", lambda *_args, **_kwargs: model)
     state = request(history=[{"role": "user", "content": "old question"},
                              {"role": "assistant", "content": "old answer"}]).to_state("test")
-    assert await nodes.response_node(state) == completed("ok")
+    node_result = await nodes.response_node(state)
+    assert node_result["final_result"] == "ok"
+    assert node_result["execution_status"] == "completed"
+    assert node_result["context_usage"]["dropped_history_messages"] == 0
     prompt = model.ainvoke.await_args.args[0]
     assert [x.type for x in prompt] == ["system", "human", "ai", "human"]
     assert [x.content for x in prompt] == [

@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-chat"
     llm_temperature: float = Field(default=0.2, ge=0, le=2)
     llm_timeout_seconds: int = Field(default=90, gt=0)
+    llm_context_window_tokens: int = Field(default=8192, ge=1024)
+    llm_output_reserve_tokens: int = Field(default=1024, ge=128)
 
     embedding_model: str = "text-embedding-3-small"
     embedding_dimensions: int = Field(default=1536, gt=0)

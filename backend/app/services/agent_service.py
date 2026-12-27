@@ -53,6 +53,7 @@ async def run_turn(db: AsyncSession, ctx: UserContext, conversation: Conversatio
     request = ExecutionInput(
         tenant_id=ctx.tenant_id, user_id=ctx.user_id, agent_id=agent.id,
         conversation_id=conv.id, user_input=content, system_prompt=agent.system_prompt,
+        model_overrides=agent.model_config_json or {},
         history=[{"role": item.role, "content": item.content}
                  for item in reversed(list(history_rows)) if item.role in {"user", "assistant"}],
     )

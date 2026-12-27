@@ -37,6 +37,7 @@ class ExecutionInput(BaseModel):
     task_id: int | None = Field(default=None, strict=True, gt=0, le=MAX_ID)
     user_input: str = Field(min_length=1, max_length=20000)
     system_prompt: str | None = None
+    model_overrides: dict[str, object] = Field(default_factory=dict)
     history: tuple[HistoryMessage, ...] = ()
 
     @model_validator(mode="after")
@@ -57,6 +58,7 @@ class ExecutionInput(BaseModel):
             "agent_id": self.agent_id, "conversation_id": self.conversation_id,
             "task_id": self.task_id, "user_input": self.user_input,
             "system_prompt": self.system_prompt,
+            "model_overrides": dict(self.model_overrides),
             "history": [message.model_dump() for message in self.history[-20:]],
             "execution_status": "running",
         }

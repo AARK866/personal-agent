@@ -53,6 +53,7 @@ async def _execute_agent_task(task_id: int):
                 agent_id=agent.id if agent else None,
                 user_input=task.input_data.get("prompt", task.task_name),
                 system_prompt=agent.system_prompt if agent else "你是一个可靠的个人助理。",
+                model_overrides=(agent.model_config_json or {}) if agent else {},
             ))
             task.status = "completed"
             task.error_message = None

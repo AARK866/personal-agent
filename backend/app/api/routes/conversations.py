@@ -105,7 +105,7 @@ async def _prepare_turn(db, conversation_id: int, payload: MessageCreate, ctx: U
     request = ExecutionInput(
         tenant_id=ctx.tenant_id, user_id=ctx.user_id, agent_id=agent.id,
         conversation_id=conv.id, user_input=payload.content,
-        system_prompt=effective_prompt, history=history,
+        system_prompt=effective_prompt, model_overrides=agent.model_config_json or {}, history=history,
     )
     return conv, request
 
