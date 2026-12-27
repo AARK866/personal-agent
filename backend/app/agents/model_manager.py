@@ -1,7 +1,7 @@
 """Centralized model configuration and construction."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -23,7 +23,7 @@ class ResolvedModelConfig:
     timeout: int
     provider: str
     base_url: str | None
-    api_key: str
+    api_key: str = field(repr=False)
 
 
 class ModelManager:

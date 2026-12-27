@@ -10,7 +10,7 @@ from contextlib import aclosing
 from anyio import CancelScope
 from starlette.responses import StreamingResponse
 
-from app.agents.events import ExecutionResult, TokenEvent
+from app.agents.events import ExecutionResult, TokenEvent, public_execution_failure
 
 logger = logging.getLogger(__name__)
 SSE_HEADERS = {"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"}
@@ -58,8 +58,9 @@ async def stream_turn(
         raise
     except Exception as exc:
         logger.warning("Streaming Agent execution failed: %s", type(exc).__name__)
+        _, code, message = public_execution_failure(exc)
         yield sse_event("error", {
-            "code": "execution_failed", "message": "Agent 执行失败，请稍后重试",
+            "code": code, "message": message,
             "user_message_id": user_message_id,
         })
         yield sse_event("done", {"status": "failed"})

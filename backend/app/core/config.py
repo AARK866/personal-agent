@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-chat"
     llm_temperature: float = Field(default=0.2, ge=0, le=2)
     llm_timeout_seconds: int = Field(default=90, gt=0)
+    agent_execution_timeout_seconds: int = Field(default=120, gt=0, le=3600)
+    chat_memory_timeout_seconds: int = Field(default=15, gt=0, le=120)
     llm_context_window_tokens: int = Field(default=8192, ge=1024)
     llm_output_reserve_tokens: int = Field(default=1024, ge=128)
     llm_history_summary_tokens: int = Field(default=512, ge=0, le=4096)

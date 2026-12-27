@@ -10,11 +10,14 @@ from time import perf_counter
 from typing import AsyncIterator, Literal
 from uuid import uuid4
 
+from httpx import TimeoutException
 from langchain_core.messages import AIMessage
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.agents import graph
-from app.agents.events import ExecutionResult, TokenEvent
+from app.agents.events import ExecutionResult, RuntimeExecutionError, TokenEvent
+from app.agents.context import ContextBudgetError
+from app.core.config import settings
 from app.agents.history_summary import MAX_HISTORY_MESSAGES
 from app.agents.nodes import text_content
 from app.agents.state import AgentState
@@ -65,11 +68,32 @@ class ExecutionInput(BaseModel):
         }
 
 
-class RuntimeExecutionError(RuntimeError):
-    """Stable safe error category; never contains provider response text."""
-    def __init__(self, code: str):
-        self.code = code
-        super().__init__(f"Agent execution failed ({code})")
+def _deadline() -> float:
+    return asyncio.get_running_loop().time() + settings.agent_execution_timeout_seconds
+
+
+def _check_deadline(deadline: float) -> None:
+    if asyncio.get_running_loop().time() >= deadline:
+        raise TimeoutError
+
+
+def _failure_code(exc: Exception) -> str:
+    if isinstance(exc, RuntimeExecutionError):
+        return exc.code
+    if isinstance(exc, (TimeoutError, TimeoutException)):
+        return "execution_timeout"
+    # The OpenAI-compatible SDK wraps transport timeouts in APITimeoutError.
+    # Keep imports optional for isolated graph tests without provider packages.
+    try:
+        from openai import APITimeoutError
+    except ImportError:
+        pass
+    else:
+        if isinstance(exc, APITimeoutError):
+            return "execution_timeout"
+    if isinstance(exc, ContextBudgetError):
+        return "context_budget_exceeded"
+    return "graph_error"
 
 
 def _answer(result) -> str:
@@ -97,16 +121,21 @@ class AgentRuntime:
     async def invoke(self, request: ExecutionInput) -> ExecutionResult:
         run_id, started = uuid4().hex, perf_counter()
         _log(run_id, request, "running", started)
+        deadline = _deadline()
         try:
-            compiled = await graph.get_agent_graph()
-            state = await compiled.ainvoke(request.to_state(run_id),
-                                           config={"configurable": {"thread_id": request.thread_id}})
+            async with asyncio.timeout_at(deadline):
+                compiled = await graph.get_agent_graph()
+                state = await compiled.ainvoke(
+                    request.to_state(run_id),
+                    config={"configurable": {"thread_id": request.thread_id}},
+                )
+            _check_deadline(deadline)
             result = _result(run_id, _answer(state), started)
         except asyncio.CancelledError:
             _log(run_id, request, "cancelled", started)
             raise
         except Exception as exc:
-            code = exc.code if isinstance(exc, RuntimeExecutionError) else "graph_error"
+            code = _failure_code(exc)
             _log(run_id, request, "failed", started, code)
             raise RuntimeExecutionError(code) from None
         _log(run_id, request, "completed", started)
@@ -122,14 +151,27 @@ class AgentRuntime:
         _log(run_id, request, "running", started)
         parts: list[str] = []
         final = None
+        deadline = _deadline()
         try:
-            compiled = await graph.get_agent_graph()
+            async with asyncio.timeout_at(deadline):
+                compiled = await graph.get_agent_graph()
+            _check_deadline(deadline)
             async with aclosing(compiled.astream(
                 request.to_state(run_id),
                 config={"configurable": {"thread_id": request.thread_id}},
                 stream_mode=["messages", "updates"],
             )) as events:
-                async for mode, data in events:
+                while True:
+                    # Bound each graph await with the SAME absolute deadline.
+                    # Never leave a timeout scope open across a yielded token:
+                    # otherwise it could cancel the caller's ASGI send or DB work.
+                    _check_deadline(deadline)
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            mode, data = await anext(events)
+                    except StopAsyncIteration:
+                        break
+                    _check_deadline(deadline)
                     if mode == "messages":
                         message, metadata = data
                         if metadata.get("langgraph_node") != "response" or not isinstance(message, AIMessage):
@@ -140,18 +182,19 @@ class AgentRuntime:
                             yield TokenEvent(content)
                     elif mode == "updates" and isinstance(data, dict) and "response" in data:
                         final = data["response"]
+            _check_deadline(deadline)
             answer = _answer(final)
+            if parts and "".join(parts) != answer:
+                raise RuntimeExecutionError("stream_mismatch")
+            result = _result(run_id, answer, started)
             if not parts:
                 # Some compatible providers produce only a final response.
                 yield TokenEvent(answer)
-            elif "".join(parts) != answer:
-                raise RuntimeExecutionError("stream_mismatch")
-            result = _result(run_id, answer, started)
         except (asyncio.CancelledError, GeneratorExit):
             _log(run_id, request, "cancelled", started)
             raise
         except Exception as exc:
-            code = exc.code if isinstance(exc, RuntimeExecutionError) else "graph_error"
+            code = _failure_code(exc)
             _log(run_id, request, "failed", started, code)
             raise RuntimeExecutionError(code) from None
         _log(run_id, request, "completed", started)

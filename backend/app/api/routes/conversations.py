@@ -10,6 +10,8 @@ from app.security.rbac import has_permissions
 from app.models.agent import Conversation, Message, Agent
 from app.schemas.agent import MessageCreate
 from app.agents.runtime import ExecutionInput, agent_runtime
+from app.agents.events import public_execution_failure
+from app.core.config import settings
 from app.services.chat_stream import DisconnectAwareStreamingResponse, SSE_HEADERS, sse_event, stream_turn
 from app.services.conversation_turn import save_user_message, save_assistant_message
 from app.memory.service import memory_service
@@ -106,6 +108,20 @@ async def page_messages(
             "next_before_id": items[0].id if has_more else None}
 
 
+async def _retrieve_memory_best_effort(tenant_id, user_id, query):
+    """Use a separate session so failed optional retrieval cannot poison chat."""
+    try:
+        async with asyncio.timeout(settings.chat_memory_timeout_seconds):
+            async with SessionLocal() as session:
+                rows = await memory_service.search(session, tenant_id, user_id, query, top_k=5)
+                return "\n".join(f"- {row.content}" for row in rows)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Optional chat memory retrieval failed: %s", type(exc).__name__)
+        return ""
+
+
 async def _prepare_turn(db, conversation_id: int, payload: MessageCreate, ctx: UserContext):
     conv = await _owned_conversation(db, conversation_id, ctx)
     agent = await db.scalar(select(Agent).where(
@@ -117,10 +133,9 @@ async def _prepare_turn(db, conversation_id: int, payload: MessageCreate, ctx: U
     history = await load_conversation_history(
         db, conversation_id=conv.id, tenant_id=ctx.tenant_id, user_id=ctx.user_id,
     )
-    memory_rows = await memory_service.search(db, ctx.tenant_id, ctx.user_id, payload.content, top_k=5) if (
+    memory_context = await _retrieve_memory_best_effort(ctx.tenant_id, ctx.user_id, payload.content) if (
         payload.enable_memory and has_permissions(ctx.permissions, "memory.read")
-    ) else []
-    memory_context = "\n".join(f"- {m.content}" for m in memory_rows)
+    ) else ""
     effective_prompt = (agent.system_prompt or "你是一个可靠的个人智能助理。")
     if memory_context:
         effective_prompt += (
@@ -138,8 +153,9 @@ async def _prepare_turn(db, conversation_id: int, payload: MessageCreate, ctx: U
 
 async def _extract_memory_best_effort(tenant_id, user_id, conv_id, text):
     try:
-        async with SessionLocal() as session:
-            await memory_service.extract_from_conversation(session, tenant_id, user_id, conv_id, text)
+        async with asyncio.timeout(settings.chat_memory_timeout_seconds):
+            async with SessionLocal() as session:
+                await memory_service.extract_from_conversation(session, tenant_id, user_id, conv_id, text)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -159,7 +175,8 @@ async def send_message(conversation_id: int, payload: MessageCreate,
         )
     except Exception as exc:
         logger.warning("Agent execution failed: %s", type(exc).__name__)
-        raise HTTPException(502, "Agent 执行失败，请稍后重试") from None
+        status, _, message = public_execution_failure(exc)
+        raise HTTPException(status, message) from None
     if payload.enable_memory and has_permissions(ctx.permissions, "memory.write"):
         await _extract_memory_best_effort(
             ctx.tenant_id, ctx.user_id, conv.id, payload.content + "\n" + result.answer)

@@ -423,3 +423,92 @@ async def test_day11_reply_metadata_and_memory_failure_do_not_invalidate_reply(e
         assert completion["assistant_message_id"] == rows[3].id
         assert completion["user_message_id"] == rows[2].id
     assert extract.await_count == 2
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.asyncio
+async def test_day12_timeout_keeps_user_message_without_partial_answer(env, monkeypatch, streaming):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from langchain_core.messages import AIMessageChunk
+    from app.core.config import settings
+
+    await seed(env)
+    headers = await login(env)
+    cid = (await env.client.post(BASE + "/conversations", headers=headers)).json()["id"]
+    monkeypatch.setattr(settings, "agent_execution_timeout_seconds", 0.10)
+    closed = asyncio.Event()
+
+    class SlowGraph:
+        async def ainvoke(self, *args, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        async def astream(self, *args, **kwargs):
+            try:
+                yield "messages", (AIMessageChunk(content="provisional"), {"langgraph_node": "response"})
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    monkeypatch.setattr(graph, "get_agent_graph", AsyncMock(return_value=SlowGraph()))
+    path = f"{BASE}/conversations/{cid}"
+    response = await env.client.post(path + ("/stream" if streaming else "/messages"), headers=headers,
+                                     json={"content": "timeout test", "enable_memory": False})
+    assert closed.is_set()
+    if streaming:
+        assert response.status_code == 200
+        events = sse_events(response.text)
+        assert [kind for kind, _ in events] == ["token", "error", "done"]
+        assert events[-2][1]["code"] == "execution_timeout"
+        assert events[-1][1]["status"] == "failed"
+    else:
+        assert response.status_code == 504
+    history = (await env.client.get(path + "/messages/page", headers=headers)).json()["items"]
+    assert [(m["role"], m["content"]) for m in history] == [("user", "timeout test")]
+
+
+@pytest.mark.asyncio
+async def test_day12_optional_memory_timeout_and_db_multiturn_continuity(env, monkeypatch):
+    import asyncio
+    from langchain_core.messages import AIMessage
+    from app.core.config import settings
+
+    await seed(env)
+    headers = await login(env)
+    client = env.client
+    cid = (await client.post(BASE + "/conversations", headers=headers)).json()["id"]
+    monkeypatch.setattr(settings, "chat_memory_timeout_seconds", 0.05)
+    monkeypatch.setattr(settings, "agent_execution_timeout_seconds", 5)
+    stopped = []
+    prompts = []
+
+    async def slow_memory(*args, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append(True)
+
+    class CapturingModel:
+        async def ainvoke(self, messages):
+            prompts.append([(m.type, m.content) for m in messages])
+            return AIMessage(content=f"reply-{len(prompts)}")
+
+    monkeypatch.setattr(conversations.memory_service, "search", slow_memory)
+    monkeypatch.setattr(conversations.memory_service, "extract_from_conversation", slow_memory)
+    monkeypatch.setattr(nodes, "build_chat_model", lambda *_: CapturingModel())
+    path = f"{BASE}/conversations/{cid}"
+    normal = await client.post(path + "/messages", headers=headers,
+                               json={"content": "remember blue", "enable_memory": True})
+    assert normal.status_code == 200, normal.text
+    stream = await client.post(path + "/stream", headers=headers,
+                               json={"content": "what color?", "enable_memory": True})
+    assert [kind for kind, _ in sse_events(stream.text)][-2:] == ["completed", "done"]
+    assert prompts[1][-3:] == [("human", "remember blue"), ("ai", "reply-1"), ("human", "what color?")]
+    assert len(stopped) == 4
+    page = (await client.get(path + "/messages/page", headers=headers)).json()
+    assert [(m["role"], m["content"]) for m in page["items"]] == [
+        ("user", "remember blue"), ("assistant", "reply-1"), ("user", "what color?"), ("assistant", "reply-2"),
+    ]
