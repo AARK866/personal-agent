@@ -1,13 +1,24 @@
-from typing import Literal
-from pydantic import BaseModel, Field
+"""Public memory request contracts. Identity always comes from UserContext."""
+
+from typing import Annotated
+
+from pydantic import BaseModel, Field, StringConstraints
+
+from app.memory.schemas import MemoryContent, MemoryReason, MemoryScore, MemoryType
+
+
 class MemoryCreate(BaseModel):
-    memory_type: Literal["profile", "preference", "semantic", "episodic", "task", "relationship"] = "semantic"
-    content: str = Field(min_length=2, max_length=10000)
-    importance: float = Field(default=0.5, ge=0, le=1)
+    memory_type: MemoryType = MemoryType.SEMANTIC
+    content: MemoryContent
+    importance: MemoryScore = 0.5
+
+
 class MemorySearch(BaseModel):
-    query: str = Field(min_length=1, max_length=2000)
-    memory_types: list[str] | None = None
+    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    memory_types: list[MemoryType] | None = Field(default=None, max_length=6)
     top_k: int = Field(default=5, ge=1, le=30)
+
+
 class MemoryUpdate(BaseModel):
-    content: str = Field(min_length=2, max_length=10000)
-    reason: str | None = None
+    content: MemoryContent
+    reason: MemoryReason | None = None

@@ -512,3 +512,141 @@ async def test_day12_optional_memory_timeout_and_db_multiturn_continuity(env, mo
     assert [(m["role"], m["content"]) for m in page["items"]] == [
         ("user", "remember blue"), ("assistant", "reply-1"), ("user", "what color?"), ("assistant", "reply-2"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_day13_memory_lifecycle_and_scoped_history(env, monkeypatch):
+    from app.core.config import settings
+    from app.models.memory import Memory, MemoryVersion
+
+    monkeypatch.setattr(settings, "embedding_api_key", "")
+    await seed(env)
+    await seed(env, config("acceptance-b"))
+    async with env.sessions.begin() as db:
+        tenant = await db.scalar(select(Tenant).where(Tenant.tenant_code == "acceptance-a"))
+        member = await create_user(db, tenant_id=tenant.id, username="member", password=PASSWORD)
+        member_id = member.id
+
+    client = env.client
+    admin = await login(env)
+    foreign = await login(env, "acceptance-b")
+    member_headers = await login(env, username="member")
+    path = BASE + "/memories"
+
+    assert (await client.get(path)).status_code == 401
+    assert (await client.get(path, headers=member_headers)).status_code == 403
+    role = await client.post(AC + "/roles", headers=admin,
+                             json={"role_code": "memory-member", "role_name": "Memory member"})
+    assert role.status_code == 201
+    role_id = role.json()["id"]
+    for permission in ("memory.read", "memory.write"):
+        assert (await client.post(AC + "/role-permissions", headers=admin,
+                                  json={"role_id": role_id, "permission_code": permission})).status_code == 200
+    assert (await client.post(f"{AC}/users/{member_id}/roles/{role_id}", headers=admin)).status_code == 200
+
+    async def create(headers, content, kind="preference"):
+        response = await client.post(path, headers=headers, json={
+            "memory_type": kind, "content": content, "importance": 0.7,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    item = await create(admin, "  preferred color blue  ")
+    assert item["content"] == "preferred color blue"
+    memory_id = item["id"]
+    other = await create(admin, "literal 100%_ discount", "semantic")
+    await create(admin, "literal 100XY discount", "semantic")
+    await create(foreign, "preferred color foreign")
+    await create(member_headers, "preferred color member")
+    history = f"{path}/{memory_id}/versions"
+
+    assert (await client.get(history, headers=admin)).json() == []
+    for headers in (foreign, member_headers):
+        rows = (await client.get(path, headers=headers)).json()
+        assert len(rows) == 1 and rows[0]["id"] != memory_id
+        assert (await client.get(history, headers=headers)).status_code == 404
+        assert (await client.put(f"{path}/{memory_id}", headers=headers,
+                                 json={"content": "unauthorized"})).status_code == 404
+        assert (await client.delete(f"{path}/{memory_id}", headers=headers)).status_code == 404
+        hits = (await client.post(path + "/search", headers=headers,
+                                  json={"query": "preferred color"})).json()
+        assert len(hits) == 1 and hits[0]["id"] != memory_id
+
+    assert (await client.get(path, headers=admin, params={"memory_type": "preference"})).json()[0]["id"] == memory_id
+    assert len((await client.get(path, headers=admin, params={"limit": 1})).json()) == 1
+    assert (await client.get(path, headers=admin, params={"memory_type": "unknown"})).status_code == 422
+    assert (await client.post(path + "/search", headers=admin,
+                              json={"query": "ok", "memory_types": ["unknown"]})).status_code == 422
+    hits = (await client.post(path + "/search", headers=admin,
+                              json={"query": "%_", "memory_types": ["semantic"]})).json()
+    assert [row["id"] for row in hits] == [other["id"]]
+
+    for content, reason in [("preferred color green", "change 1"),
+                            ("preferred color teal", "change 2"),
+                            ("  preferred color teal  ", "no-op")]:
+        response = await client.put(f"{path}/{memory_id}", headers=admin,
+                                    json={"content": content, "reason": reason})
+        assert response.status_code == 200, response.text
+    versions = (await client.get(history, headers=admin)).json()
+    assert versions == [
+        {"version": 2, "old_content": "preferred color green",
+         "new_content": "preferred color teal", "change_reason": "change 2"},
+        {"version": 1, "old_content": "preferred color blue",
+         "new_content": "preferred color green", "change_reason": "change 1"},
+    ]
+    assert (await client.get(history, headers=admin, params={"limit": 1, "offset": 1})).json() == versions[1:]
+    assert (await client.get(history, headers=admin, params={"offset": -1})).status_code == 422
+    assert (await client.put(f"{path}/{memory_id}", headers=admin,
+                             json={"content": " ", "reason": "invalid"})).status_code == 422
+    assert (await client.delete(f"{path}/{memory_id}", headers=admin)).json() == {"deleted": True}
+    assert (await client.delete(f"{path}/{memory_id}", headers=admin)).json() == {"deleted": True}
+    assert (await client.get(history, headers=admin)).status_code == 404
+    assert (await client.put(f"{path}/{memory_id}", headers=admin,
+                             json={"content": "resurrect"})).status_code == 404
+    assert (await client.post(path + "/search", headers=admin,
+                              json={"query": "preferred color"})).json() == []
+    assert (await client.get(path, headers=admin, params={"memory_type": "preference"})).json() == []
+    async with env.sessions() as db:
+        stored = await db.get(Memory, memory_id)
+        assert stored.status == "deleted" and stored.embedding is None
+        assert stored.content == "preferred color teal"
+        assert await db.scalar(select(func.count()).select_from(MemoryVersion).where(
+            MemoryVersion.memory_id == memory_id)) == 2
+
+
+@pytest.mark.asyncio
+async def test_day13_model_extraction_skips_invalid_candidates(env, monkeypatch):
+    import langchain_openai
+    from app.core.config import settings
+    from app.memory.service import memory_service
+
+    monkeypatch.setattr(settings, "embedding_api_key", "")
+    monkeypatch.setattr(settings, "llm_api_key", "test-key")
+    records = [
+        {"memory_type": "invalid", "content": "invalid kind text"},
+        {"memory_type": "profile", "content": "   "},
+        {"memory_type": "preference", "content": "  prefers blue notebooks  ",
+         "importance": 0.9, "confidence": 0.95},
+        {"memory_type": "task", "content": "incorrect score", "importance": 2},
+        {"memory_type": "task", "content": "finish the project", "importance": 0.6},
+    ]
+
+    class FakeExtractor:
+        def __init__(self, **kwargs):
+            pass
+
+        async def ainvoke(self, messages):
+            return SimpleNamespace(content=json.dumps(records))
+
+    monkeypatch.setattr(langchain_openai, "ChatOpenAI", FakeExtractor)
+    await seed(env)
+    async with env.sessions() as db:
+        user = await db.scalar(select(User))
+        saved = await memory_service.extract_from_conversation(
+            db, user.tenant_id, user.id, 123, "test")
+        assert [row.content for row in saved] == ["prefers blue notebooks", "finish the project"]
+        assert saved[0].confidence == 0.95
+        assert saved[0].source_type == "conversation" and saved[0].source_id == "123"
+        assert saved[0].importance == 0.9
+        assert await memory_service.extract_from_conversation(
+            db, user.tenant_id, user.id, 123, "test") == []
