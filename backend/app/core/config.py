@@ -54,6 +54,7 @@ class Settings(BaseSettings):
 
     embedding_model: str = "text-embedding-3-small"
     embedding_dimensions: int = Field(default=1536, gt=0)
+    embedding_timeout_seconds: float = Field(default=8.0, gt=0, le=120, allow_inf_nan=False)
     embedding_api_key: str = ""
     embedding_base_url: str = "https://api.openai.com/v1"
 

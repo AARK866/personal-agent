@@ -650,3 +650,83 @@ async def test_day13_model_extraction_skips_invalid_candidates(env, monkeypatch)
         assert saved[0].importance == 0.9
         assert await memory_service.extract_from_conversation(
             db, user.tenant_id, user.id, 123, "test") == []
+
+
+@pytest.mark.asyncio
+async def test_day14_vector_storage_and_embedding_failure_keep_memory_lifecycle(env, monkeypatch):
+    from app.memory.embedding import EmbeddingAdapter
+    from app.memory.constants import MEMORY_VECTOR_DIMENSIONS
+    from app.memory.service import memory_service
+    from app.core.config import Settings
+    from app.models.memory import Memory
+
+    vector = [3.0, 4.0] + [0.0] * (MEMORY_VECTOR_DIMENSIONS - 2)
+    replies = iter([vector, [1.0], vector])
+
+    class FakeProvider:
+        async def aembed_query(self, text):
+            return next(replies)
+
+    cfg = Settings(_env_file=None, embedding_api_key="test-key", embedding_dimensions=1536)
+    monkeypatch.setattr(memory_service, "embedding", EmbeddingAdapter(cfg, provider_factory=lambda **_: FakeProvider()))
+    await seed(env)
+    headers = await login(env)
+    path = BASE + "/memories"
+    created = await env.client.post(path, headers=headers, json={"content": "喜欢蓝色笔记本"})
+    assert created.status_code == 200, created.text
+    memory_id = created.json()["id"]
+    async with env.sessions() as db:
+        item = await db.get(Memory, memory_id)
+        assert list(item.embedding[:2]) == pytest.approx([0.6, 0.8])
+
+    # An invalid replacement vector must clear the outdated embedding, while
+    # content and history are committed normally.
+    edited = await env.client.put(f"{path}/{memory_id}", headers=headers,
+                                  json={"content": "喜欢绿色笔记本", "reason": "update"})
+    assert edited.status_code == 200, edited.text
+    async with env.sessions() as db:
+        assert (await db.get(Memory, memory_id)).embedding is None
+    versions = (await env.client.get(f"{path}/{memory_id}/versions", headers=headers)).json()
+    assert versions[0]["new_content"] == "喜欢绿色笔记本"
+    assert (await env.client.put(f"{path}/{memory_id}", headers=headers,
+                                 json={"content": "喜欢紫色笔记本"})).status_code == 200
+    async with env.sessions() as db:
+        assert list((await db.get(Memory, memory_id)).embedding[:2]) == pytest.approx([0.6, 0.8])
+
+
+@pytest.mark.asyncio
+async def test_day14_vector_sql_failure_rolls_back_only_savepoint(env, caplog):
+    from app.memory.service import MemoryService
+    from app.memory.embedding import EmbeddingAdapter
+    from app.core.config import Settings
+    from app.models.memory import Memory
+    from app.memory.constants import MEMORY_VECTOR_DIMENSIONS
+
+    class FakeProvider:
+        async def aembed_query(self, text):
+            return [1.0] + [0.0] * (MEMORY_VECTOR_DIMENSIONS - 1)
+
+    service = MemoryService(EmbeddingAdapter(
+        Settings(_env_file=None, embedding_api_key="test-key", embedding_dimensions=1536),
+        provider_factory=lambda **_: FakeProvider()))
+    await seed(env)
+    await seed(env, config("acceptance-b"))
+    async with env.sessions() as db:
+        first, second = (await db.scalars(select(User).order_by(User.id))).all()
+        own = await service.create(db, first.tenant_id, first.id, "profile", "keyword own")
+        await service.create(db, second.tenant_id, second.id, "profile", "keyword foreign")
+        deleted = await service.create(db, first.tenant_id, first.id, "profile", "keyword deleted")
+        await service.forget(db, first.tenant_id, first.id, deleted.id)
+        await service.create(db, first.tenant_id, first.id, "task", "keyword task")
+
+        # SQLite cannot execute the pgvector <=> operator: this exercises an
+        # actual SQLAlchemy database error inside a SAVEPOINT.
+        hits = await service.search(db, first.tenant_id, first.id, "keyword", ["profile"])
+        assert [item.id for item in hits] == [own.id]
+        assert "vector retrieval failed" in caplog.text
+        assert db.is_active and not db.in_nested_transaction()
+        assert await db.scalar(select(func.count()).select_from(Memory)) == 4
+        edited = await service.update(db, first.tenant_id, first.id, own.id, "keyword updated")
+        assert edited.content == "keyword updated"
+        history = await service.versions(db, first.tenant_id, first.id, own.id)
+        assert history[0].old_content == "keyword own"

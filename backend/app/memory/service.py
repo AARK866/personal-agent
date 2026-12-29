@@ -1,40 +1,23 @@
 import logging
 from sqlalchemy import select, func
 from pydantic import ValidationError
-from langchain_openai import OpenAIEmbeddings
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from app.core.config import settings
 from app.models.memory import Memory, MemoryVersion
 from app.memory.repository import MemoryRepository
+from app.memory.embedding import EmbeddingAdapter
+from app.memory.retrieval import fuse_candidates
 from app.memory.schemas import ExtractedMemory, MemoryType
 from app.schemas.memory import MemoryUpdate
 
 logger = logging.getLogger(__name__)
 
 class MemoryService:
-    def __init__(self):
-        self._embedding = None
-
-    def _embeddings(self):
-        if not settings.embedding_api_key:
-            return None
-        if self._embedding is None:
-            self._embedding = OpenAIEmbeddings(
-                model=settings.embedding_model,
-                api_key=settings.embedding_api_key,
-                base_url=settings.embedding_base_url,
-                dimensions=settings.embedding_dimensions,
-            )
-        return self._embedding
+    def __init__(self, embedding=None):
+        self.embedding = embedding if embedding is not None else EmbeddingAdapter()
 
     async def _vector(self, text: str):
-        provider = self._embeddings()
-        if provider is None:
-            return None
-        try:
-            return await provider.aembed_query(text)
-        except Exception:
-            logger.exception("Memory embedding failed; keyword fallback will be used")
-            return None
+        return await self.embedding.embed(text)
 
     async def create(self, db, tenant_id, user_id, memory_type, content, importance=0.5,
                      source_type="manual", source_id=None, metadata=None, confidence=0.8):
@@ -58,34 +41,31 @@ class MemoryService:
             db, tenant_id, user_id, limit=limit, memory_type=kind)
 
     async def search(self, db, tenant_id, user_id, query, memory_types=None, top_k=5):
+        query = query.strip()
+        if not 1 <= top_k <= 30:
+            raise ValueError("top_k must be between 1 and 30")
+        if not query:
+            return []
         base = MemoryRepository.active_query(tenant_id, user_id)
         if memory_types:
             base = base.where(Memory.memory_type.in_([MemoryType(kind).value for kind in memory_types]))
-        lexical_rows = list((await db.scalars(
-            base.where(Memory.content.icontains(query, autoescape=True))
-            .order_by(Memory.importance.desc(), Memory.created_at.desc(), Memory.id.desc()).limit(top_k * 3)
-        )).all())
+        limit = top_k * 3
+        lexical_rows = await MemoryRepository.lexical_candidates(db, base, query, limit)
         vector = await self._vector(query)
-        vector_rows = []
-        if vector is not None:
-            try:
-                vector_rows = list((await db.scalars(
-                    base.where(Memory.embedding.is_not(None))
-                    .order_by(Memory.embedding.cosine_distance(vector)).limit(top_k * 3)
-                )).all())
-            except Exception:
-                logger.exception("Vector retrieval failed; falling back to lexical retrieval")
-        # Weighted reciprocal-rank fusion keeps lexical search useful for exact terms.
-        scores = {}
-        objects = {}
-        for weight, rows in ((0.45, lexical_rows), (0.55, vector_rows)):
-            for rank, row in enumerate(rows, 1):
-                objects[row.id] = row
-                scores[row.id] = scores.get(row.id, 0.0) + weight / (60 + rank)
-        if not scores:
+        if vector is None:
             return lexical_rows[:top_k]
-        ranked = sorted(scores, key=scores.get, reverse=True)
-        return [objects[i] for i in ranked[:top_k]]
+        try:
+            # PostgreSQL aborts a transaction after a failed SQL statement.
+            # Roll back only the vector query to a savepoint, preserving the
+            # request transaction and the already-fetched keyword results.
+            async with db.begin_nested():
+                vector_rows = await MemoryRepository.vector_candidates(db, base, vector, limit)
+        except SQLAlchemyError as exc:
+            if not db.is_active or (isinstance(exc, DBAPIError) and exc.connection_invalidated):
+                raise
+            logger.warning("Memory vector retrieval failed; using lexical fallback")
+            return lexical_rows[:top_k]
+        return fuse_candidates(lexical_rows, vector_rows, top_k)
 
     async def update(self, db, tenant_id, user_id, memory_id, content, reason=None):
         payload = MemoryUpdate(content=content, reason=reason)

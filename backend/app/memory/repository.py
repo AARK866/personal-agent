@@ -1,5 +1,7 @@
 """Scoped queries for the existing memories and memory_versions tables."""
 
+import math
+
 from sqlalchemy import select
 
 from app.models.memory import Memory, MemoryVersion
@@ -41,6 +43,30 @@ class MemoryRepository:
             Memory.importance.desc(), Memory.created_at.desc(), Memory.id.desc()
         ).limit(limit))
         return list(result.all())
+
+    @staticmethod
+    async def lexical_candidates(db, base, query, limit):
+        stmt = base.where(Memory.content.icontains(query, autoescape=True)).order_by(
+            Memory.importance.desc(), Memory.created_at.desc(), Memory.id.desc()
+        ).limit(limit)
+        return list((await db.scalars(stmt)).all())
+
+    @staticmethod
+    def vector_statement(base, vector, limit):
+        # Keep the bare cosine-distance expression as the ORDER BY key so
+        # PostgreSQL may use the existing HNSW vector_cosine_ops index.
+        distance = Memory.embedding.cosine_distance(vector)
+        return base.add_columns(distance.label("distance")).where(
+            Memory.embedding.is_not(None)
+        ).order_by(distance).limit(limit)
+
+    @classmethod
+    async def vector_candidates(cls, db, base, vector, limit):
+        rows = (await db.execute(cls.vector_statement(base, vector, limit))).all()
+        # A legacy zero vector may yield NaN cosine distance. Exclude invalid
+        # distances instead of treating them as semantic hits.
+        return [item for item, distance in rows
+                if distance is not None and math.isfinite(distance)]
 
     @staticmethod
     async def versions(db, tenant_id, user_id, memory_id, *, limit=50, offset=0):

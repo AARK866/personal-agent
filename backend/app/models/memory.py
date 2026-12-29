@@ -2,6 +2,7 @@ from sqlalchemy import String, Text, Float, ForeignKey, JSON, DateTime
 from sqlalchemy.orm import Mapped, mapped_column
 from pgvector.sqlalchemy import Vector
 from app.models.base import Base, TimestampMixin
+from app.memory.constants import MEMORY_VECTOR_DIMENSIONS
 
 class Memory(Base, TimestampMixin):
     __tablename__ = "memories"
@@ -17,7 +18,7 @@ class Memory(Base, TimestampMixin):
     source_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="active", index=True)
     metadata_json: Mapped[dict] = mapped_column("metadata", JSON, default=dict)
-    embedding: Mapped[list | None] = mapped_column(Vector(1536), nullable=True)
+    embedding: Mapped[list | None] = mapped_column(Vector(MEMORY_VECTOR_DIMENSIONS), nullable=True)
 
 class MemoryVersion(Base):
     __tablename__ = "memory_versions"
