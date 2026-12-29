@@ -22,3 +22,9 @@ class MemorySearch(BaseModel):
 class MemoryUpdate(BaseModel):
     content: MemoryContent
     reason: MemoryReason | None = None
+
+
+class MemoryDuplicateQuery(BaseModel):
+    memory_type: MemoryType = MemoryType.SEMANTIC
+    content: MemoryContent
+    top_k: int = Field(default=5, ge=1, le=30)

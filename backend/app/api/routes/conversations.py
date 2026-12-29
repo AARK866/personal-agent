@@ -179,7 +179,7 @@ async def send_message(conversation_id: int, payload: MessageCreate,
         raise HTTPException(status, message) from None
     if payload.enable_memory and has_permissions(ctx.permissions, "memory.write"):
         await _extract_memory_best_effort(
-            ctx.tenant_id, ctx.user_id, conv.id, payload.content + "\n" + result.answer)
+            ctx.tenant_id, ctx.user_id, conv.id, payload.content)
     return {"answer": result.answer, "status": "completed"}
 
 
@@ -199,7 +199,7 @@ async def stream_message(conversation_id: int, payload: MessageCreate,
 
     async def after_commit(result):
         await _extract_memory_best_effort(
-            tenant_id, user_id, conv_id, payload.content + "\n" + result.answer)
+            tenant_id, user_id, conv_id, payload.content)
 
     can_write_memory = payload.enable_memory and has_permissions(ctx.permissions, "memory.write")
     return DisconnectAwareStreamingResponse(

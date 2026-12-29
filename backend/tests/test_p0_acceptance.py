@@ -423,6 +423,7 @@ async def test_day11_reply_metadata_and_memory_failure_do_not_invalidate_reply(e
         assert completion["assistant_message_id"] == rows[3].id
         assert completion["user_message_id"] == rows[2].id
     assert extract.await_count == 2
+    assert [call.args[-1] for call in extract.await_args_list] == ["first", "second"]
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -730,3 +731,170 @@ async def test_day14_vector_sql_failure_rolls_back_only_savepoint(env, caplog):
         assert edited.content == "keyword updated"
         history = await service.versions(db, first.tenant_id, first.id, own.id)
         assert history[0].old_content == "keyword own"
+
+
+@pytest.mark.asyncio
+async def test_day15_automatic_exact_merge_is_scoped_and_skips_embedding_for_duplicates(env):
+    from unittest.mock import AsyncMock
+    from app.memory.schemas import ExtractedMemory
+    from app.memory.service import MemoryService
+    from app.models.memory import Memory, MemoryVersion
+
+    extractor = SimpleNamespace(extract=AsyncMock())
+    embedding = SimpleNamespace(embed=AsyncMock(return_value=None))
+    service = MemoryService(embedding=embedding, extractor=extractor)
+    await seed(env)
+    await seed(env, config("acceptance-b"))
+    async with env.sessions() as db:
+        first, second = (await db.scalars(select(User).order_by(User.id))).all()
+        member = await create_user(db, tenant_id=first.tenant_id, username="member", password=PASSWORD)
+        await db.commit()
+        extractor.extract.return_value = [ExtractedMemory(
+            memory_type="preference", content="I prefer green tea", importance=0.6)]
+        inserted = await service.extract_from_conversation(db, first.tenant_id, first.id, 101, "first")
+        assert len(inserted) == 1
+        original_id = inserted[0].id
+        assert inserted[0].metadata_json == {"observed_conversation_ids": ["101"]}
+        extractor.extract.return_value = [ExtractedMemory(
+            memory_type="preference", content="  I   PREFER green tea ", importance=0.9, confidence=0.95)]
+        assert await service.extract_from_conversation(db, first.tenant_id, first.id, 102, "second") == []
+        assert await service.extract_from_conversation(db, first.tenant_id, first.id, 102, "retry") == []
+        assert embedding.embed.await_count == 1
+        item = await db.get(Memory, original_id)
+        assert item.content == "I prefer green tea" and item.source_id == "101"
+        assert item.importance == 0.9 and item.confidence == 0.95
+        assert item.metadata_json == {"observed_conversation_ids": ["101", "102"]}
+        assert await db.scalar(select(func.count()).select_from(MemoryVersion)) == 0
+
+        # The same text in another owner or type must be independent.
+        assert len(await service.extract_from_conversation(db, second.tenant_id, second.id, 103, "other tenant")) == 1
+        assert len(await service.extract_from_conversation(db, first.tenant_id, member.id, 103, "other user")) == 1
+        extractor.extract.return_value = [ExtractedMemory(
+            memory_type="semantic", content="I prefer green tea")]
+        assert len(await service.extract_from_conversation(db, first.tenant_id, first.id, 104, "new type")) == 1
+        extractor.extract.return_value = [ExtractedMemory(
+            memory_type="preference", content="I do not prefer green tea")]
+        assert len(await service.extract_from_conversation(db, first.tenant_id, first.id, 105, "negation")) == 1
+        # User-authored manual records can suppress the same automatic fact,
+        # but their scores/content/metadata are not rewritten.
+        manual = await service.create(db, first.tenant_id, first.id, "task", "Finish course", 0.2)
+        extractor.extract.return_value = [ExtractedMemory(
+            memory_type="task", content="finish course", importance=1, confidence=1)]
+        assert await service.extract_from_conversation(db, first.tenant_id, first.id, 106, "manual fact") == []
+        await db.refresh(manual)
+        assert manual.importance == 0.2 and manual.metadata_json == {}
+        assert manual.content == "Finish course" and manual.source_type == "manual"
+        assert await db.scalar(select(func.count()).select_from(Memory)) == 6
+
+
+@pytest.mark.asyncio
+async def test_day15_duplicate_preview_api_is_read_only_and_scoped(env, monkeypatch):
+    from app.core.config import settings
+    from app.models.memory import Memory
+    monkeypatch.setattr(settings, "embedding_api_key", "")
+    await seed(env)
+    await seed(env, config("acceptance-b"))
+    async with env.sessions.begin() as db:
+        tenant = await db.scalar(select(Tenant).where(Tenant.tenant_code == "acceptance-a"))
+        await create_user(db, tenant_id=tenant.id, username="member", password=PASSWORD)
+    admin = await login(env)
+    foreign = await login(env, "acceptance-b")
+    member = await login(env, username="member")
+    path = BASE + "/memories"
+    body = {"memory_type": "preference", "content": "  I PREFER green tea "}
+    first = (await env.client.post(path, headers=admin, json=body)).json()["id"]
+    second = (await env.client.post(path, headers=foreign, json=body)).json()["id"]
+    deleted = (await env.client.post(path, headers=admin, json=body)).json()["id"]
+    await env.client.delete(f"{path}/{deleted}", headers=admin)
+    body["content"] = "i   prefer green tea"
+    assert (await env.client.post(path + "/duplicates", json=body)).status_code == 401
+    assert (await env.client.post(path + "/duplicates", headers=member, json=body)).status_code == 403
+    for headers, row_id in ((admin, first), (foreign, second)):
+        result = await env.client.post(path + "/duplicates", headers=headers, json=body)
+        assert result.status_code == 200, result.text
+        assert [(x["id"], x["match_type"], x["similarity"]) for x in result.json()] == [(row_id, "exact", 1.0)]
+    assert (await env.client.post(path + "/duplicates", headers=admin,
+        json={**body, "memory_type": "task"})).json() == []
+    assert (await env.client.post(path + "/duplicates", headers=admin,
+        json={**body, "top_k": 31})).status_code == 422
+    async with env.sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(Memory)) == 3
+
+
+@pytest.mark.asyncio
+async def test_day15_preview_similarity_advisory_and_sql_failure_degrades(env, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.memory.repository import MemoryRepository
+    from app.memory.service import MemoryService
+    vector = [1.0] + [0.0] * 1535
+    service = MemoryService(embedding=SimpleNamespace(embed=AsyncMock(return_value=vector)))
+    await seed(env)
+    async with env.sessions() as db:
+        user = await db.scalar(select(User))
+        exact = await service.create(db, user.tenant_id, user.id, "preference", "tea preferences")
+        near = await service.create(db, user.tenant_id, user.id, "preference", "enjoys green tea")
+        low = await service.create(db, user.tenant_id, user.id, "preference", "likes football")
+        # SQLite fails on <=>; exact result survives and session remains usable.
+        result = await service.duplicate_preview(db, user.tenant_id, user.id, "preference", "tea preferences")
+        assert [x["id"] for x in result] == [exact.id]
+        assert db.is_active and not db.in_nested_transaction()
+        # Exercise the pgvector result consumer with controlled distances.
+        mock = AsyncMock(return_value=[(exact, 0), (near, 0.05), (low, 0.5)])
+        monkeypatch.setattr(MemoryRepository, "vector_matches", mock)
+        result = await service.duplicate_preview(db, user.tenant_id, user.id, "preference", "tea preferences")
+        assert [(x["id"], x["match_type"]) for x in result] == [(exact.id, "exact"), (near.id, "similar")]
+        assert result[1]["similarity"] == pytest.approx(0.95)
+        assert (await db.get(type(near), near.id)).status == "active"
+        assert "memories.tenant_id" in str(mock.call_args.args[1])
+
+
+@pytest.mark.asyncio
+async def test_day15_exact_match_scans_past_first_page(env):
+    from app.memory.repository import MemoryRepository
+    from app.models.memory import Memory
+    await seed(env)
+    async with env.sessions() as db:
+        user = await db.scalar(select(User))
+        db.add_all([Memory(tenant_id=user.tenant_id, user_id=user.id, memory_type="task",
+                           content=f"unrelated task {i}", embedding=None)
+                    for i in range(105)])
+        target = Memory(tenant_id=user.tenant_id, user_id=user.id, memory_type="task",
+                        content=" Finish   this project", embedding=None)
+        db.add(target)
+        await db.commit()
+        matches = await MemoryRepository.exact_ids(
+            db, user.tenant_id, user.id, "task", "finish this project", limit=5)
+        assert matches == [target.id]
+
+
+@pytest.mark.asyncio
+async def test_day15_failed_later_observation_preserves_committed_snapshot(env, monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+    from app.memory.schemas import ExtractedMemory
+    from app.memory.service import MemoryService
+    from app.models.memory import Memory
+
+    candidates = [
+        ExtractedMemory(memory_type="task", content="finish first task"),
+        ExtractedMemory(memory_type="task", content="finish second task"),
+        ExtractedMemory(memory_type="task", content="finish third task"),
+    ]
+    service = MemoryService(embedding=SimpleNamespace(embed=AsyncMock(return_value=None)),
+                           extractor=SimpleNamespace(extract=AsyncMock(return_value=candidates)))
+    persist = service._persist_extracted
+
+    async def fail_second(db, tenant_id, user_id, conversation_id, candidate):
+        if candidate is candidates[1]:
+            await db.scalar(select(User.id))
+            raise RuntimeError("PRIVATE-WRITE-ERROR")
+        return await persist(db, tenant_id, user_id, conversation_id, candidate)
+
+    monkeypatch.setattr(service, "_persist_extracted", fail_second)
+    await seed(env)
+    async with env.sessions() as db:
+        user = await db.scalar(select(User))
+        result = await service.extract_from_conversation(db, user.tenant_id, user.id, 1, "tasks")
+        assert [item.content for item in result] == ["finish first task"]
+        assert await db.scalar(select(func.count()).select_from(Memory)) == 1
+        assert db.is_active and db.in_transaction()  # SELECT above started a fresh transaction.
+        assert "PRIVATE-WRITE-ERROR" not in caplog.text

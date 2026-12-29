@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.dependencies import require_permissions, UserContext
-from app.schemas.memory import MemoryCreate, MemorySearch, MemoryUpdate
+from app.schemas.memory import MemoryCreate, MemorySearch, MemoryUpdate, MemoryDuplicateQuery
 from app.memory.service import memory_service
 from app.memory.schemas import MemoryType
 
@@ -34,6 +34,12 @@ async def search_memories(payload: MemorySearch, db: AsyncSession = Depends(get_
         payload.query, payload.memory_types, payload.top_k)
     return [{"id": x.id, "type": x.memory_type, "content": x.content,
              "importance": x.importance} for x in rows]
+
+@router.post("/duplicates")
+async def preview_duplicates(payload: MemoryDuplicateQuery, db: AsyncSession = Depends(get_db),
+                             ctx: UserContext = Depends(require_permissions("memory.read"))):
+    return await memory_service.duplicate_preview(
+        db, ctx.tenant_id, ctx.user_id, payload.memory_type, payload.content, payload.top_k)
 
 @router.put("/{memory_id}")
 async def update_memory(memory_id: int, payload: MemoryUpdate,

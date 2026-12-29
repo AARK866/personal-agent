@@ -52,6 +52,12 @@ class Settings(BaseSettings):
     llm_output_reserve_tokens: int = Field(default=1024, ge=128)
     llm_history_summary_tokens: int = Field(default=512, ge=0, le=4096)
 
+    memory_extraction_enabled: bool = True
+    memory_extraction_timeout_seconds: float = Field(default=8.0, gt=0, le=120, allow_inf_nan=False)
+    memory_extraction_min_importance: float = Field(default=0.4, ge=0, le=1, allow_inf_nan=False)
+    memory_extraction_min_confidence: float = Field(default=0.7, ge=0, le=1, allow_inf_nan=False)
+    memory_duplicate_similarity_threshold: float = Field(default=0.9, ge=0.5, le=1, allow_inf_nan=False)
+
     embedding_model: str = "text-embedding-3-small"
     embedding_dimensions: int = Field(default=1536, gt=0)
     embedding_timeout_seconds: float = Field(default=8.0, gt=0, le=120, allow_inf_nan=False)

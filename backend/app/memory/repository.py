@@ -5,6 +5,8 @@ import math
 from sqlalchemy import select
 
 from app.models.memory import Memory, MemoryVersion
+from app.models.identity import User
+from app.memory.deduplication import canonical_content
 
 
 class MemoryRepository:
@@ -45,6 +47,39 @@ class MemoryRepository:
         return list(result.all())
 
     @staticmethod
+    async def lock_owner(db, tenant_id, user_id):
+        # Serialize automatic writes for this owner without holding this lock
+        # during the external embedding request. PostgreSQL NO KEY UPDATE
+        # allows unrelated foreign-key checks while excluding another writer.
+        stmt = select(User.id).where(
+            User.tenant_id == tenant_id, User.id == user_id, User.is_active.is_(True)
+        ).with_for_update(key_share=True)
+        return await db.scalar(stmt)
+
+    @classmethod
+    async def exact_ids(cls, db, tenant_id, user_id, memory_type, content, *, limit=1):
+        # No migration: scan only this owner's active same-type text, in
+        # bounded pages, without loading embeddings or unrelated users.
+        key = canonical_content(content)
+        base = cls.active_query(tenant_id, user_id).where(
+            Memory.memory_type == memory_type
+        ).with_only_columns(Memory.id, Memory.content)
+        found = []
+        last_id = 0
+        while len(found) < limit:
+            rows = (await db.execute(base.where(Memory.id > last_id)
+                                    .order_by(Memory.id).limit(100))).all()
+            if not rows:
+                break
+            for memory_id, text in rows:
+                if canonical_content(text) == key:
+                    found.append(memory_id)
+                    if len(found) == limit:
+                        return found
+            last_id = rows[-1][0]
+        return found
+
+    @staticmethod
     async def lexical_candidates(db, base, query, limit):
         stmt = base.where(Memory.content.icontains(query, autoescape=True)).order_by(
             Memory.importance.desc(), Memory.created_at.desc(), Memory.id.desc()
@@ -61,12 +96,14 @@ class MemoryRepository:
         ).order_by(distance).limit(limit)
 
     @classmethod
-    async def vector_candidates(cls, db, base, vector, limit):
+    async def vector_matches(cls, db, base, vector, limit):
         rows = (await db.execute(cls.vector_statement(base, vector, limit))).all()
-        # A legacy zero vector may yield NaN cosine distance. Exclude invalid
-        # distances instead of treating them as semantic hits.
-        return [item for item, distance in rows
+        return [(item, distance) for item, distance in rows
                 if distance is not None and math.isfinite(distance)]
+
+    @classmethod
+    async def vector_candidates(cls, db, base, vector, limit):
+        return [item for item, _ in await cls.vector_matches(db, base, vector, limit)]
 
     @staticmethod
     async def versions(db, tenant_id, user_id, memory_id, *, limit=50, offset=0):
