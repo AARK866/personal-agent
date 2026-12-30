@@ -898,3 +898,39 @@ async def test_day15_failed_later_observation_preserves_committed_snapshot(env, 
         assert await db.scalar(select(func.count()).select_from(Memory)) == 1
         assert db.is_active and db.in_transaction()  # SELECT above started a fresh transaction.
         assert "PRIVATE-WRITE-ERROR" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_day16_memory_management_flow(env, monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "embedding_api_key", "")
+    await seed(env)
+    headers = await login(env)
+    path = BASE + "/memories"
+
+    async def request(method, suffix="", status=200, **kwargs):
+        result = await env.client.request(method, path + suffix, headers=headers, **kwargs)
+        assert result.status_code == status, result.text
+        return result.json()
+
+    body = {"content": "每周整理笔记", "memory_type": "task"}
+    row = await request("POST", json=body)
+    key = "/" + str(row["id"])
+    assert await request("GET", key + "/versions") == []
+    matches = await request("POST", "/duplicates", json={**body, "top_k": 6})
+    assert matches[0]["id"] == row["id"] and matches[0]["match_type"] == "exact"
+    for i in range(1, 13):
+        await request("PUT", key, json={"content": f"每周整理笔记第{i}版", "reason": f"修改{i}"})
+    versions = await request("GET", key + "/versions?limit=11&offset=0")
+    assert versions[0]["change_reason"] == "修改12"
+    assert versions[0]["old_content"] == "每周整理笔记第11版"
+    assert len(versions) == 11
+    tail = await request("GET", key + "/versions?limit=11&offset=10")
+    assert [v["version"] for v in versions[:10]+tail] == list(range(12, 0, -1))
+    search = {"query": "整理", "memory_types": ["task"], "top_k": 30}
+    assert (await request("POST", "/search", json=search))[0]["id"] == row["id"]
+    assert await request("GET", "?memory_type=relationship") == []
+    await request("DELETE", key)
+    assert await request("GET", "?memory_type=task") == []
+    assert await request("POST", "/search", json=search) == []
+    await request("GET", key + "/versions", status=404)
