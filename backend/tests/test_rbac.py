@@ -497,3 +497,40 @@ async def test_sse_partial_answer_is_not_persisted(env, monkeypatch):
     assert "private-provider-body" not in response.text
     history = (await call(env, "GET", path + "/messages", headers=env.member)).json()
     assert [(m["role"], m["content"]) for m in history] == [("user", "question")]
+
+
+@pytest.mark.asyncio
+async def test_day17_skill_discovery_and_execution(env):
+    path = BASE + "/skills"
+    payload = {"skill_code": "short_text", "skill_name": "短文统计",
+               "handler_key": "text_statistics",
+               "input_schema": {"properties": {"text": {"maxLength": 5}}}}
+    assert (await env.client.get(path)).status_code == 401
+    assert (await call(env, "GET", path, headers=env.member)).status_code == 403
+    role = await role_for(env, ["skill.read"])
+    assert (await call(env, "POST", path + "/register", headers=env.member, json=payload)).status_code == 403
+    for key, value, status in [("handler_key", "unknown", 422), ("skill_code", "current_datetime", 409),
+                               ("input_schema", {"$ref": "https://example.invalid/schema"}, 422)]:
+        assert (await call(env, "POST", path + "/register", json={**payload, key: value})).status_code == status
+    assert (await call(env, "POST", path + "/register", json=payload)).status_code == 200
+    assert (await call(env, "POST", path + "/register", json=payload)).status_code == 409
+    detail = path + "/short_text"
+    items = (await call(env, "GET", path, headers=env.member)).json()
+    info = (await call(env, "GET", detail, headers=env.member)).json()
+    assert info in items and not info["builtin"] and "handler_key" not in info
+    assert info["input_schema"]["properties"]["text"]["maxLength"] == 5
+    assert info["input_schema"]["required"] == ["text"]
+    assert (await call(env, "GET", detail, headers=env.foreign)).status_code == 404
+    execute = detail + "/execute"
+    data = {"arguments": {"text": "A B"}}
+    assert (await call(env, "POST", execute, headers=env.foreign, json=data)).status_code == 404
+    assert (await call(env, "POST", execute, headers=env.member, json=data)).status_code == 403
+    await grant(env, role, "skill.execute")
+    result = await call(env, "POST", execute, headers=env.member, json=data)
+    assert result.json() == {"tool": "short_text", "result": {"words": 2, "lines": 1, "characters": 3}}
+    for args in [{}, {"text": 7}, {"text": "private-long-text"}, {"text": "ok", "x": 1}]:
+        response = await call(env, "POST", execute, json={"arguments": args})
+        assert response.status_code == 422 and "private-long-text" not in response.text
+    clock = path + "/current_datetime/execute"
+    assert (await call(env, "POST", clock, json={})).json()["result"]["timezone"] == "UTC"
+    assert (await call(env, "POST", clock, json={"arguments": {"timezone_name": "Unknown/Zone"}})).status_code == 422
